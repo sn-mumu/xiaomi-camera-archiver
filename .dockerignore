@@ -1,0 +1,21 @@
+# 构建上下文排除项：镜像只包含 app/（见 Dockerfile 的 COPY app/）
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 测试与文档不进入构建上下文
+tests/
+README.md
+
+# 运行期产物
+logs/
+state/
+*.log
+
+# 本地配置与版本库
+.env
+.git/
+.gitignore
+.idea/
+.vscode/

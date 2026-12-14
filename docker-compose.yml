@@ -1,0 +1,18 @@
+services:
+  xiaomi-archiver:
+    build: .
+    image: xiaomi-camera-archiver:armhf
+    container_name: xiaomi-archiver
+    restart: unless-stopped
+    env_file: .env
+    mem_limit: 512m
+    volumes:
+      # 视频根目录 1:1 原样挂载，容器内绝对路径与宿主机完全一致
+      - /media/devmon/sda1-usb-WDC_WD50_00LPVX-:/media/devmon/sda1-usb-WDC_WD50_00LPVX-
+      - ./state:/app/state
+      - ./logs:/app/logs
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

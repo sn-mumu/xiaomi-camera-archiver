@@ -1,0 +1,796 @@
+"""常驻归档主流程（单进程单线程）。
+
+每轮：获取全局锁 -> 扫描 -> 分组 -> 规划批次 -> 每批空间预检（必要时清理）
+-> ffmpeg -c copy 拼接 -> ffprobe/体积校验 -> 原子改名 -> 复核源快照后删除源
+-> 清理空小时目录 -> 写状态/日志。锁覆盖整轮，拿不到锁只记日志等待下一轮。
+
+安全要点：
+* 所有"当前时间"统一走 ``naming.now_local()``（固定 UTC+8，不依赖系统时区）；
+* ``REQUIRE_STABLE_SNAPSHOT=false`` 时跳过两轮 (size, mtime) 快照一致性，
+  但仍要求小时结束 + QUIET_PERIOD 且组内最新 mtime 静默（单轮冒烟用；
+  两轮稳定性默认开启，针对生产常驻场景）；
+* 清理保护：本批源/目标、本轮已产出归档、本轮开始后修改过的文件一律不删；
+  ``CAMERA_DATE_FILTER`` 非空时强制关闭清理（防止小范围冒烟误删其他日期/机位）；
+* 单批连续失败达 ``MAX_CONSECUTIVE_FAILURES`` 后进入 ``FAILURE_BACKOFF_HOURS`` 退避，
+  到期自动重试；
+* 注册 SIGTERM/SIGINT：置停止标志、清理当前 .part、退出（docker stop 不残留）。
+
+兼容两种运行布局：
+* 容器内：``COPY app/ /app/`` 后的扁平布局，``python3 -u /app/main.py``；
+* 包内：单元测试 ``import app.main``。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import signal
+import sys
+import time
+import traceback
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+if __package__:
+    from . import merger, naming, planner, space, store
+    from .config import Config, ConfigError
+else:  # pragma: no cover - 容器内扁平布局
+    import merger  # type: ignore
+    import naming  # type: ignore
+    import planner  # type: ignore
+    import space  # type: ignore
+    import store  # type: ignore
+    from config import Config, ConfigError  # type: ignore
+
+LOGGER_NAME = "xiaomi-camera-archiver"
+LOG_FILE_NAME = "archiver.log"
+LOG_MAX_BYTES = 10 * 1024 * 1024
+LOG_BACKUP_COUNT = 5
+DRY_RUN_SAMPLE_SIZE = 10
+
+
+def bool_text(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def setup_logging(config: Config) -> logging.Logger:
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.setLevel(getattr(logging, config.log_level, logging.INFO))
+    logger.propagate = False
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:  # noqa: BLE001
+            pass
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    stream = logging.StreamHandler(stream=sys.stdout)
+    stream.setFormatter(formatter)
+    logger.addHandler(stream)
+    try:
+        os.makedirs(config.log_dir, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            os.path.join(config.log_dir, LOG_FILE_NAME),
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    except OSError as exc:
+        logger.warning("log_file_unavailable dir=%s error=%r", config.log_dir, exc)
+    return logger
+
+
+class Runtime:
+    """跨轮保持的对象（扫描快照、时长缓存、状态）。"""
+
+    def __init__(self, config: Config, log: logging.Logger) -> None:
+        self.config = config
+        self.log = log
+        self.planner = planner.Planner(config.quiet_period_minutes)
+        self.space = space.SpaceManager(config.cameras_root)
+        self.merger = merger.Merger(
+            config.ffmpeg_bin,
+            config.ffprobe_bin,
+            log=log,
+            faststart=config.faststart,
+            size_tolerance=config.size_tolerance,
+            audio_transcode_size_tolerance=config.audio_transcode_size_tolerance,
+        )
+        self.state = store.StateStore(config.state_dir)
+        self.heartbeat = store.Heartbeat(config.state_dir)
+        self.lock = store.GlobalLock(
+            os.path.join(config.state_dir, store.LOCK_FILE_NAME),
+            log=log,
+            use_file_lock=not config.dry_run,
+        )
+        self.stop_requested = False
+
+
+# ------------------------------------------------------------------ startup
+def _startup_check(config: Config) -> Tuple[Optional[str], List[str]]:
+    """启动前置校验。返回 (错误描述 | None, 实际扫描的机位列表)。
+
+    约束：CAMERAS_ROOT 必须存在、不能是文件系统根、至少包含一个机位目录
+    （或 CAMERA_IDS 指定的目录至少存在一个）。不满足时由 main 以退出码 2 退出。
+    """
+    root_real = os.path.realpath(config.cameras_root)
+    if not os.path.isdir(root_real):
+        return "cameras_root_missing:{0}".format(root_real), []
+    if os.path.dirname(root_real) == root_real:
+        return "cameras_root_is_filesystem_root:{0}".format(root_real), []
+    try:
+        discovered = planner.discover_cameras(root_real)
+    except FileNotFoundError as exc:
+        return "cameras_root_unreadable:{0!r}".format(exc), []
+    if config.camera_ids:
+        existing = [
+            camera
+            for camera in config.camera_ids
+            if os.path.isdir(os.path.join(root_real, camera))
+        ]
+        if not existing:
+            return "camera_ids_not_found:{0}".format(",".join(config.camera_ids)), []
+        return None, existing
+    if not discovered:
+        return "no_camera_dirs:{0}".format(root_real), []
+    return None, discovered
+
+
+def _install_signal_handlers(runtime: Runtime) -> None:
+    """SIGTERM/SIGINT：置停止标志 -> 清理当前 .part -> 退出（docker stop 不残留）。"""
+
+    def _handle(signum: int, _frame: Any) -> None:
+        runtime.stop_requested = True
+        runtime.log.warning("shutdown_requested signal=%s", signum)
+        runtime.merger.cleanup_active_temps()
+        raise SystemExit(0)
+
+    for name in ("SIGTERM", "SIGINT"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            signal.signal(signum, _handle)
+        except (ValueError, OSError, RuntimeError):
+            runtime.log.debug("signal_handler_unavailable signal=%s", name)
+
+
+def run_once_exit_code(config: Config, result: Dict[str, Any]) -> int:
+    """RUN_ONCE 退出码语义。
+
+    DRY_RUN：成功（status=dry_run）返回 0，否则 1；
+    实跑：status!=ok 或 failed>0 或 aborted 返回 1，全部成功返回 0。
+    """
+    if config.dry_run:
+        return 0 if result.get("status") == "dry_run" else 1
+    if result.get("status") != "ok":
+        return 1
+    if int(result.get("failed", 0)) > 0:
+        return 1
+    if result.get("aborted"):
+        return 1
+    return 0
+
+
+# ------------------------------------------------------------------ helpers
+def _batch_state_key(batch: planner.ClipGroup) -> str:
+    return "{0}|{1}".format(batch.camera_id, batch.hour)
+
+
+def _format_epoch(epoch: Optional[float]) -> str:
+    if not epoch:
+        return "none"
+    return naming.epoch_to_local(float(epoch)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _is_within_root(path: str, root_real: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.abspath(path), root_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _cleanup_empty_hour_dirs(config: Config, log: logging.Logger, batch: planner.ClipGroup) -> None:
+    """1080p 源目录删空后，若目录名匹配 ^\\d{10}$ 且为空则删除该层目录（非递归）。"""
+    seen: List[str] = []
+    root = os.path.abspath(config.cameras_root)
+    for clip in batch.clips:
+        parent = os.path.dirname(os.path.abspath(clip.path))
+        if parent in seen:
+            continue
+        # 只处理 <机位>/<YYYYMMDDHH> 这一层
+        if os.path.dirname(os.path.dirname(parent)) != root:
+            continue
+        if not naming.HOUR_DIR_PATTERN.match(os.path.basename(parent)):
+            continue
+        seen.append(parent)
+    for path in seen:
+        try:
+            if os.path.isdir(path) and not os.listdir(path):
+                os.rmdir(path)
+                log.info("hour_dir_removed path=%s", path)
+        except OSError as exc:
+            log.debug("hour_dir_remove_failed path=%s error=%r", path, exc)
+
+
+def _execute_batch(
+    config: Config,
+    runtime: Runtime,
+    batch: planner.ClipGroup,
+    produced_archives: Set[str],
+    protect_mtime_since: float,
+    now: datetime,
+) -> Dict[str, Any]:
+    """心跳包装：每批开始/结束都 touch，长批次期间容器 HEALTHCHECK 不误杀。"""
+    runtime.heartbeat.touch()
+    try:
+        return _process_batch(
+            config, runtime, batch, produced_archives, protect_mtime_since, now
+        )
+    finally:
+        runtime.heartbeat.touch()
+
+
+def _process_batch(
+    config: Config,
+    runtime: Runtime,
+    batch: planner.ClipGroup,
+    produced_archives: Set[str],
+    protect_mtime_since: float,
+    now: datetime,
+) -> Dict[str, Any]:
+    """处理一个批次。返回 status=merged/failed/space_insufficient。"""
+    log = runtime.log
+    camera_dir = os.path.join(config.cameras_root, batch.camera_id)
+    day = batch.day
+    hour = batch.hour_of_day
+
+    # 输出目录必须是 CAMERAS_ROOT 下的真实路径（防止符号链接逃逸）
+    root_real = os.path.realpath(config.cameras_root)
+    output_real = os.path.realpath(camera_dir)
+    if output_real == root_real or not _is_within_root(output_real, root_real):
+        log.error(
+            "batch_rejected camera=%s hour=%s reason=unsafe_output_dir dir=%s",
+            batch.camera_id,
+            batch.hour,
+            camera_dir,
+        )
+        return {
+            "status": "failed",
+            "reason": "unsafe_output_dir",
+            "deleted": 0,
+            "bytes_archived": 0,
+            "bytes_freed": 0,
+        }
+
+    try:
+        target_name = naming.choose_archive_name(camera_dir, day, hour)
+    except RuntimeError as exc:
+        log.warning("batch_skipped camera=%s hour=%s reason=archive_name_exhausted error=%r", batch.camera_id, batch.hour, exc)
+        return {
+            "status": "failed",
+            "reason": "archive_name_exhausted",
+            "deleted": 0,
+            "bytes_archived": 0,
+            "bytes_freed": 0,
+        }
+    target_path = os.path.join(camera_dir, day, target_name)
+
+    # 日期过滤激活时强制关闭清理，避免小范围冒烟误删其他日期/机位
+    cleanup_enabled = config.cleanup_enabled and not config.camera_date_filter
+    required = int(batch.total_size * config.space_safety_factor)
+    protected = [clip.path for clip in batch.clips] + [target_path] + sorted(produced_archives)
+    decision = runtime.space.ensure_space(
+        camera_dir,
+        required,
+        config.min_free_space_bytes,
+        cleanup_enabled=cleanup_enabled,
+        keep_days=config.cleanup_keep_days,
+        now=now,
+        protected_paths=protected,
+        protect_mtime_since=protect_mtime_since,
+        camera_ids=config.camera_ids or None,
+    )
+    log.info(
+        "space_check camera=%s hour=%s required=%d avail_before=%d avail_after=%d min_free=%d ok=%s cleanup=%s freed=%d",
+        batch.camera_id,
+        batch.hour,
+        required,
+        decision.available_before,
+        decision.available_after,
+        config.min_free_space_bytes,
+        bool_text(decision.ok),
+        bool_text(decision.cleanup_attempted),
+        decision.freed_bytes,
+    )
+    if not decision.ok:
+        log.warning(
+            "space_insufficient camera=%s hour=%s required=%d avail=%d min_free=%d freed=%d deleted=%d reason=%s",
+            batch.camera_id,
+            batch.hour,
+            required,
+            decision.available_after,
+            config.min_free_space_bytes,
+            decision.freed_bytes,
+            len(decision.deleted),
+            decision.reason or "unknown",
+        )
+        return {
+            "status": "space_insufficient",
+            "reason": decision.reason or "unknown",
+            "deleted": 0,
+            "bytes_archived": 0,
+            "bytes_freed": decision.freed_bytes,
+        }
+
+    log.info(
+        "merge_start camera=%s hour=%s clips=%d bytes=%d target=%s",
+        batch.camera_id,
+        batch.hour,
+        len(batch.clips),
+        batch.total_size,
+        target_path,
+    )
+    try:
+        outcome = runtime.merger.merge(batch.clips, target_path)
+    except Exception as exc:  # noqa: BLE001 - 单批异常不能拖垮整轮
+        log.warning(
+            "merge_failed camera=%s hour=%s reason=exception error=%r", batch.camera_id, batch.hour, exc
+        )
+        return {
+            "status": "failed",
+            "reason": "exception",
+            "deleted": 0,
+            "bytes_archived": 0,
+            "bytes_freed": decision.freed_bytes,
+        }
+    if not outcome.ok:
+        log.warning(
+            "merge_failed camera=%s hour=%s reason=%s target=%s",
+            batch.camera_id,
+            batch.hour,
+            outcome.reason,
+            target_path,
+        )
+        return {
+            "status": "failed",
+            "reason": outcome.reason,
+            "deleted": 0,
+            "bytes_archived": 0,
+            "bytes_freed": decision.freed_bytes,
+        }
+
+    log.info(
+        "merge_done camera=%s hour=%s clips=%d source_bytes=%d output_bytes=%d "
+        "source_duration=%.2f output_duration=%.2f audio_transcoded=%s audio_codecs=%s "
+        "size_tolerance=%.2f target=%s",
+        batch.camera_id,
+        batch.hour,
+        outcome.clips,
+        outcome.source_bytes,
+        outcome.output_bytes,
+        outcome.source_duration,
+        outcome.output_duration,
+        bool_text(outcome.audio_transcoded),
+        ",".join(outcome.audio_codecs) or "-",
+        outcome.size_tolerance,
+        outcome.target_path,
+    )
+    if outcome.target_path:
+        produced_archives.add(os.path.abspath(outcome.target_path))
+
+    deleted = 0
+    if not outcome.sources_moved:
+        for clip in batch.clips:
+            # 删除前复核 (size, mtime)：与扫描快照不一致说明源在合并期间被改写/追加，
+            # 跳过删除（保留源，下一轮按迟到片段重新处理）
+            try:
+                stat_result = os.stat(clip.path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning("source_delete_failed path=%s error=%r", clip.path, exc)
+                continue
+            if int(stat_result.st_size) != int(clip.size) or float(stat_result.st_mtime) != float(clip.mtime):
+                log.warning(
+                    "source_changed_skip path=%s scanned_size=%d scanned_mtime=%.3f size=%d mtime=%.3f",
+                    clip.path,
+                    clip.size,
+                    clip.mtime,
+                    int(stat_result.st_size),
+                    float(stat_result.st_mtime),
+                )
+                continue
+            try:
+                os.unlink(clip.path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning("source_delete_failed path=%s error=%r", clip.path, exc)
+                continue
+            deleted += 1
+            log.info(
+                "source_deleted path=%s size=%d batch=%s_%s",
+                clip.path,
+                int(clip.size),
+                day,
+                hour,
+            )
+    # 单片段直接移动、ffmpeg 合并两条路径成功后都要回收空小时目录
+    _cleanup_empty_hour_dirs(config, log, batch)
+    return {
+        "status": "merged",
+        "reason": outcome.reason,
+        "deleted": deleted,
+        "bytes_archived": outcome.source_bytes,
+        "bytes_freed": decision.freed_bytes,
+        "target_path": outcome.target_path,
+    }
+
+
+def _log_dry_run_summary(
+    config: Config,
+    runtime: Runtime,
+    outcome: planner.ScanOutcome,
+    groups: Dict[Any, planner.ClipGroup],
+    mergeable: List[planner.ClipGroup],
+    waiting: int,
+) -> None:
+    log = runtime.log
+    eligible = runtime.planner.eligible_batches(groups, naming.now_local())
+    log.info(
+        "dry_run_summary dry_run=true cameras=%d files=%d groups=%d mergeable=%d waiting=%d time_eligible=%d filter=%s cleanup=%s",
+        len(outcome.file_counts),
+        outcome.total_files,
+        len(groups),
+        len(mergeable),
+        waiting,
+        len(eligible),
+        config.camera_date_filter or "none",
+        bool_text(config.cleanup_enabled and not config.camera_date_filter),
+    )
+    for camera_id in sorted(outcome.file_counts):
+        log.info("dry_run_camera camera=%s files=%d", camera_id, outcome.file_counts[camera_id])
+    available: Optional[int] = None
+    try:
+        available = runtime.space.available(config.cameras_root)
+    except OSError as exc:
+        log.warning("space_check ok=unknown reason=statvfs_error error=%r", exc)
+    need_free = config.min_free_space_bytes
+    # 首轮所有组都只记基线，严格可合并数为 0；此时退回展示"按时间已可合并"的批次，
+    # 并标注 stable=false，便于观察实跑后的预期行为（绝不写盘）。
+    stable_keys = {(batch.camera_id, batch.hour) for batch in mergeable}
+    pool = mergeable if mergeable else eligible
+    sample = pool[:DRY_RUN_SAMPLE_SIZE]
+    for batch in sample:
+        camera_dir = os.path.join(config.cameras_root, batch.camera_id)
+        try:
+            target_name = naming.choose_archive_name(camera_dir, batch.day, batch.hour_of_day)
+        except RuntimeError:
+            target_name = "unavailable"
+        required = int(batch.total_size * config.space_safety_factor)
+        log.info(
+            "dry_run_batch camera=%s hour=%s clips=%d bytes=%d required=%d stable=%s target=%s",
+            batch.camera_id,
+            batch.hour,
+            len(batch.clips),
+            batch.total_size,
+            required,
+            bool_text((batch.camera_id, batch.hour) in stable_keys),
+            os.path.join(batch.camera_id, batch.day, target_name),
+        )
+        if available is not None:
+            log.info(
+                "dry_run_space camera=%s hour=%s required=%d avail=%d min_free=%d sufficient=%s",
+                batch.camera_id,
+                batch.hour,
+                required,
+                available,
+                need_free,
+                bool_text(available >= required + need_free),
+            )
+    if len(pool) > len(sample):
+        log.info("dry_run_batch_truncated shown=%d total=%d", len(sample), len(pool))
+
+
+def run_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
+    if not runtime.lock.acquire():
+        runtime.log.info("lock_busy path=%s mode=%s", runtime.lock.path, runtime.lock.mode)
+        return {"status": "lock_busy"}
+    try:
+        return _run_locked_round(config, runtime)
+    finally:
+        runtime.lock.release()
+
+
+def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
+    log = runtime.log
+    now = naming.now_local()
+    round_started_epoch = time.time()
+    if not config.dry_run:
+        # 干跑不写任何运行期产物（除日志）；心跳只在实跑模式下维护
+        runtime.heartbeat.touch()
+    runtime.merger.prune()
+    state = runtime.state.load()
+
+    if not os.path.isdir(config.cameras_root):
+        log.error("error event=missing_cameras_root path=%s", config.cameras_root)
+        return {"status": "missing_root"}
+
+    outcome = planner.scan(config.cameras_root, config.camera_ids)
+    log.info(
+        "scan_summary cameras=%d files=%d groups=%d unparsable=%d hint_mismatch=%d hour_dir_mismatch=%d missing_cameras=%d",
+        len(outcome.file_counts),
+        outcome.total_files,
+        len(outcome.groups),
+        sum(outcome.unparsable.values()),
+        sum(outcome.hint_mismatch.values()),
+        sum(outcome.hour_dir_mismatch.values()),
+        len(outcome.missing_cameras),
+    )
+    if outcome.missing_cameras:
+        log.warning(
+            "missing_cameras cameras=%s count=%d",
+            ",".join(outcome.missing_cameras),
+            len(outcome.missing_cameras),
+        )
+    for camera_id in sorted(outcome.unparsable):
+        count = outcome.unparsable[camera_id]
+        if count:
+            log.info("unparsable_files camera=%s count=%d", camera_id, count)
+
+    stable_keys = runtime.planner.refresh(outcome.groups)
+    groups = planner.filter_by_date(outcome.groups, config.camera_date_filter)
+    if config.require_stable_snapshot:
+        mergeable = runtime.planner.mergeable_batches(groups, now, stable_keys)
+    else:
+        # 单轮/冒烟模式：跳过两轮快照一致性，但静默期约束仍然生效
+        mergeable = runtime.planner.eligible_batches(groups, now)
+    waiting = max(0, len(groups) - len(mergeable))
+    log.info(
+        "batch_plan candidates=%d mergeable=%d waiting=%d limit=%d filter=%s stable_required=%s",
+        len(groups),
+        len(mergeable),
+        waiting,
+        config.max_batches_per_cycle,
+        config.camera_date_filter or "none",
+        bool_text(config.require_stable_snapshot),
+    )
+
+    if config.dry_run:
+        _log_dry_run_summary(config, runtime, outcome, groups, mergeable, waiting)
+        return {
+            "status": "dry_run",
+            "files": outcome.total_files,
+            "groups": len(groups),
+            "mergeable": len(mergeable),
+            "waiting": waiting,
+        }
+
+    if config.camera_date_filter:
+        log.warning(
+            "cleanup_disabled_by_date_filter filter=%s", config.camera_date_filter
+        )
+
+    stats = state["stats"]
+    failures = state.get("failures")
+    if not isinstance(failures, dict):
+        failures = {}
+    merged = 0
+    failed = 0
+    deleted = 0
+    bytes_archived = 0
+    bytes_freed = 0
+    aborted = False
+    backoff_skipped = 0
+    produced_archives: Set[str] = set()
+    protect_mtime_since = round_started_epoch
+
+    # 连续失败退避：未到 next_retry_at 的组本轮跳过（不调用 ffmpeg）
+    candidates: List[planner.ClipGroup] = []
+    for batch in mergeable:
+        entry = failures.get(_batch_state_key(batch))
+        if isinstance(entry, dict):
+            retry_at = float(entry.get("next_retry_at", 0) or 0)
+            if retry_at > round_started_epoch:
+                backoff_skipped += 1
+                log.warning(
+                    "batch_backoff camera=%s hour=%s failures=%d next_retry_at=%s",
+                    batch.camera_id,
+                    batch.hour,
+                    int(entry.get("count", 0) or 0),
+                    _format_epoch(retry_at),
+                )
+                continue
+        candidates.append(batch)
+    selected = candidates[: config.max_batches_per_cycle]
+    stats["batches_backoff"] = int(stats.get("batches_backoff", 0)) + backoff_skipped
+
+    for index, batch in enumerate(selected):
+        if aborted or runtime.stop_requested:
+            break
+        result = _execute_batch(
+            config, runtime, batch, produced_archives, protect_mtime_since, now
+        )
+        status = result["status"]
+        key = _batch_state_key(batch)
+        deleted += int(result["deleted"])
+        bytes_archived += int(result["bytes_archived"])
+        bytes_freed += int(result["bytes_freed"])
+        if status == "merged":
+            merged += 1
+            failures.pop(key, None)
+        elif status == "failed":
+            failed += 1
+            entry = failures.get(key)
+            if not isinstance(entry, dict):
+                entry = {"count": 0}
+            entry["count"] = int(entry.get("count", 0) or 0) + 1
+            entry["last_reason"] = str(result.get("reason", "unknown"))
+            entry["updated_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+            if entry["count"] >= config.max_consecutive_failures:
+                entry["next_retry_at"] = round_started_epoch + config.failure_backoff_hours * 3600
+                log.error(
+                    "batch_stuck camera=%s hour=%s failures=%d reason=%s next_retry_at=%s",
+                    batch.camera_id,
+                    batch.hour,
+                    entry["count"],
+                    entry["last_reason"],
+                    _format_epoch(entry["next_retry_at"]),
+                )
+            failures[key] = entry
+        elif status == "space_insufficient":
+            aborted = True
+            log.warning(
+                "batch_abort reason=space_insufficient remaining=%d",
+                max(0, len(selected) - index - 1),
+            )
+
+    state["failures"] = failures
+    state["last_run_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+    stats["cycles"] = int(stats.get("cycles", 0)) + 1
+    stats["batches_merged"] = int(stats.get("batches_merged", 0)) + merged
+    stats["batches_failed"] = int(stats.get("batches_failed", 0)) + failed
+    stats["sources_deleted"] = int(stats.get("sources_deleted", 0)) + deleted
+    stats["bytes_archived"] = int(stats.get("bytes_archived", 0)) + bytes_archived
+    stats["bytes_freed"] = int(stats.get("bytes_freed", 0)) + bytes_freed
+    stats["last_status"] = "space_insufficient" if aborted else "ok"
+    runtime.state.save()
+    log.info(
+        "cycle_done merged=%d failed=%d deleted=%d bytes_archived=%d bytes_freed=%d backoff=%d aborted=%s stopped=%s",
+        merged,
+        failed,
+        deleted,
+        bytes_archived,
+        bytes_freed,
+        backoff_skipped,
+        bool_text(aborted),
+        bool_text(runtime.stop_requested),
+    )
+    return {
+        "status": "ok",
+        "merged": merged,
+        "failed": failed,
+        "deleted": deleted,
+        "aborted": aborted,
+        "backoff": backoff_skipped,
+        "stopped": runtime.stop_requested,
+    }
+
+
+def _log_startup(config: Config, log: logging.Logger) -> None:
+    log.info(
+        "startup dry_run=%s run_once=%s interval=%d quiet=%d factor=%s min_free_gb=%s cleanup=%s keep_days=%d max_batches=%d filter=%s level=%s",
+        bool_text(config.dry_run),
+        bool_text(config.run_once),
+        config.scan_interval_seconds,
+        config.quiet_period_minutes,
+        config.space_safety_factor,
+        config.min_free_space_gb,
+        bool_text(config.cleanup_enabled),
+        config.cleanup_keep_days,
+        config.max_batches_per_cycle,
+        config.camera_date_filter or "none",
+        config.log_level,
+    )
+    log.info(
+        "startup_guards stability_required=%s faststart=%s max_consecutive_failures=%d backoff_hours=%d "
+        "orphan_part_max_age_hours=%d size_tolerance=%s audio_transcode_size_tolerance=%s",
+        bool_text(config.require_stable_snapshot),
+        bool_text(config.faststart),
+        config.max_consecutive_failures,
+        config.failure_backoff_hours,
+        config.orphan_part_max_age_hours,
+        config.size_tolerance,
+        config.audio_transcode_size_tolerance,
+    )
+    if not config.require_stable_snapshot:
+        # 两轮 (size, mtime) 一致性默认开启，仅在生产常驻下有效；
+        # 关闭后仍要求"小时结束 + QUIET_PERIOD"与组内最新 mtime 静默。
+        log.warning(
+            "stability_required=false 跳过两轮快照一致性校验（单轮/冒烟模式），"
+            "仍要求小时结束+QUIET_PERIOD 与组内最新 mtime 静默"
+        )
+    log.info(
+        "startup_paths cameras_root=%s camera_ids=%s log_dir=%s state_dir=%s config_file=%s",
+        config.cameras_root,
+        ",".join(config.camera_ids) if config.camera_ids else "auto",
+        config.log_dir,
+        config.state_dir,
+        config.config_file or "none",
+    )
+    # 时区自检：全部"当前时间"统一固定 UTC+8，避免依赖宿主机/容器时区
+    log.info(
+        "tz_selfcheck offset=+08:00 now_local=%s",
+        naming.now_local().strftime("%Y-%m-%dT%H:%M:%S"),
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        config = Config.from_env()
+    except ConfigError as exc:
+        print("[xiaomi-camera-archiver] 配置错误: {0}".format(exc), file=sys.stderr)
+        return 2
+    log = setup_logging(config)
+
+    error, cameras = _startup_check(config)
+    if error:
+        log.error("startup_failed reason=%s", error)
+        print("[xiaomi-camera-archiver] 启动校验失败: {0}".format(error), file=sys.stderr)
+        return 2
+
+    runtime = Runtime(config, log)
+    _install_signal_handlers(runtime)
+    _log_startup(config, log)
+    log.info("startup_cameras cameras=%s count=%d", ",".join(cameras), len(cameras))
+    try:
+        candidates = len(
+            planner.scan(config.cameras_root, config.camera_ids or cameras).groups
+        )
+    except (OSError, FileNotFoundError):
+        candidates = 0
+    log.info("startup_archive_candidates candidates=%d", candidates)
+    if not config.dry_run:
+        removed = merger.cleanup_orphan_temps(
+            config.cameras_root, config.orphan_part_max_age_hours, now_epoch=time.time(), log=log
+        )
+        if removed:
+            log.info("orphan_temp_cleanup_done removed=%d", removed)
+
+    if config.run_once:
+        try:
+            result = run_round(config, runtime)
+        except Exception as exc:  # noqa: BLE001 - 单轮模式异常直接非 0 退出
+            log.error("error mode=run_once error=%r\n%s", exc, traceback.format_exc())
+            return 1
+        exit_code = run_once_exit_code(config, result)
+        log.info(
+            "run_once_done status=%s merged=%s failed=%s aborted=%s exit_code=%d",
+            result.get("status"),
+            result.get("merged", 0),
+            result.get("failed", 0),
+            bool_text(bool(result.get("aborted"))),
+            exit_code,
+        )
+        return exit_code
+
+    try:
+        while not runtime.stop_requested:
+            try:
+                run_round(config, runtime)
+            except Exception as exc:  # noqa: BLE001 - 常驻模式不允许退出
+                log.error("error mode=loop error=%r\n%s", exc, traceback.format_exc())
+            time.sleep(config.scan_interval_seconds)
+    except KeyboardInterrupt:
+        log.info("shutdown reason=keyboard_interrupt")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,25 @@
+# Environment / secrets
+.env
+
+# Runtime state & logs
+state/
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Archiver temp artifacts
+*.part.mp4
+*.concat.txt
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
