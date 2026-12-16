@@ -162,6 +162,7 @@ class OverrideTest(unittest.TestCase):
             self.assertTrue(config.dry_run)
             self.assertEqual(len(captured.output), 1)
             self.assertIn("config_file_unknown_keys", captured.output[0])
+            self.assertIn("配置文件包含未知键", captured.output[0])
             self.assertIn("ALSO_UNKNOWN", captured.output[0])
 
     def test_config_file_missing(self):

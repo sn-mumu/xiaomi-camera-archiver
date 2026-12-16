@@ -12,6 +12,8 @@
 * 任何失败/异常（含 TimeoutExpired、KeyboardInterrupt）都删除 .part 与列表，保留全部源文件；
 * ffprobe 失败不缓存，下一轮自动重试；
 * 启动时清理疑似孤儿 ``*.part.mp4`` / ``*.concat.txt``（仅限归档命名目录内）。
+日志约定：运行日志统一采用“事件键 + 中文简短描述 + key=value 字段”格式，
+内部原因码/状态值保持英文兼容（便于日志检索与工具解析）。
 """
 
 from __future__ import annotations
@@ -50,7 +52,10 @@ AUDIO_FALLBACK_BITRATE = "64k"
 
 
 def parse_bitrate_bps(value: str) -> Optional[int]:
-    """解析 ffmpeg 风格码率文本（如 ``64k``/``64000``）为 bits/s；非法返回 None。"""
+    """解析 ffmpeg 风格码率文本为 bits/s（k=1000、m=1000000，支持小数）；非法返回 None。
+
+    空串、非数字、nan/inf、非正值或溢出均返回 None。
+    """
     text = str(value or "").strip().lower()
     if not text:
         return None
@@ -117,10 +122,12 @@ def escape_concat_path(path: str) -> str:
 
 
 def build_concat_line(path: str) -> str:
+    """生成 ffmpeg concat 列表的一行：``file '<转义后的路径>'``。"""
     return "file '{0}'".format(escape_concat_path(path))
 
 
 def write_concat_list(list_path: str, paths: Sequence[str]) -> None:
+    """以 UTF-8 写出 concat 列表文件（每行一个绝对路径的 build_concat_line）。"""
     with open(list_path, "w", encoding="utf-8") as handle:
         for path in paths:
             handle.write(build_concat_line(os.path.abspath(path)) + "\n")
@@ -136,6 +143,12 @@ def stderr_tail(text: Optional[str], limit: int = 200) -> str:
 
 @dataclass
 class ProbeResult:
+    """ffprobe 探测结果。
+
+    has_video：是否存在视频流；duration：探测时长（秒，取 format/stream 最大值，缺失为 0）；
+    audio_codecs：音频流编码名元组（小写、非空）；audio_bitrate：首个有效音频码率 bits/s。
+    """
+
     has_video: bool
     duration: float
     audio_codecs: Tuple[str, ...] = ()
@@ -144,6 +157,15 @@ class ProbeResult:
 
 @dataclass
 class MergeOutcome:
+    """单批合并结果；reason 为内部原因码契约（调用方/tests 依赖）。
+
+    失败原因码：no_clips、target_exists、move_failed:<err>、mkdir_failed:<err>、
+    source_probe_failed:<文件名>、ffmpeg_rc:<rc>:<stderr尾>、probe_output_failed、
+    no_video_stream、zero_duration、duration_short:实际<下限、
+    output_stat_failed:<err>、size_short:实际<下限、os_error:<err>；
+    成功原因码：moved_single（单片段移动）、copied_single（跨设备复制）、merged（ffmpeg 拼接）。
+    """
+
     ok: bool
     reason: str
     target_path: Optional[str] = None
@@ -163,6 +185,7 @@ class ProcessRunner:
     """真实子进程执行器；测试可注入同名接口的 fake。"""
 
     def run(self, cmd: Sequence[str]) -> subprocess.CompletedProcess:
+        """执行外部命令并捕获 stdout/stderr（文本模式，超时 FFMPEG_TIMEOUT_SECONDS）。"""
         return subprocess.run(
             list(cmd),
             stdout=subprocess.PIPE,
@@ -173,6 +196,8 @@ class ProcessRunner:
 
 
 class Merger:
+    """视频合并器：单片段移动、多片段 concat -c copy、校验与临时文件登记。"""
+
     def __init__(
         self,
         ffmpeg_bin: str = "ffmpeg",
@@ -183,6 +208,11 @@ class Merger:
         size_tolerance: float = DEFAULT_SIZE_TOLERANCE,
         audio_transcode_size_tolerance: float = DEFAULT_AUDIO_TRANSCODE_SIZE_TOLERANCE,
     ) -> None:
+        """初始化合并器（可注入 runner/logger 及 faststart、两档体积容差）。
+
+        初始化 probe 缓存、活动临时文件集合与 -aac_coder fast 能力缓存；
+        失败探测不写入 _probes（下一轮自动重试）。
+        """
         self.ffmpeg_bin = ffmpeg_bin
         self.ffprobe_bin = ffprobe_bin
         self._runner = runner or ProcessRunner()
@@ -194,11 +224,13 @@ class Merger:
         self._aac_coder_fast_cache: Optional[bool] = None
         self.log = log
 
-    # --------------------------------------------------------- active temps
+    # --------------------------------------------------------- 活动临时文件
     def _register_temp(self, path: str) -> None:
+        """登记活动临时文件绝对路径，供信号中断时 cleanup_active_temps 清理。"""
         self._active_temps.add(os.path.abspath(path))
 
     def _unregister_temp(self, path: str) -> None:
+        """从活动集合注销临时文件绝对路径（正常清理完成后调用）。"""
         self._active_temps.discard(os.path.abspath(path))
 
     def cleanup_active_temps(self) -> None:
@@ -207,7 +239,7 @@ class Merger:
             self._remove_file(path)
         self._active_temps.clear()
 
-    # ------------------------------------------------------------------ ffprobe
+    # -------------------------------------------------------------- ffprobe 探测
     def probe(self, path: str) -> Optional[ProbeResult]:
         """探测媒体信息。失败结果**不缓存**，下一轮（或下次调用）会重新尝试。"""
         key = os.path.abspath(path)
@@ -225,6 +257,10 @@ class Merger:
                 del self._probes[key]
 
     def _probe_uncached(self, path: str) -> Optional[ProbeResult]:
+        """直接调用 ffprobe 探测媒体信息（不读写缓存）。
+
+        由 probe 缓存成功结果；失败/异常/输出非法返回 None 且不缓存，下一轮自动重试。
+        """
         cmd = [
             self.ffprobe_bin,
             "-v",
@@ -238,11 +274,11 @@ class Merger:
         try:
             proc = self._runner.run(cmd)
         except Exception as exc:  # noqa: BLE001 - 子进程异常统一降级为探测失败
-            self.log.warning("probe_failed path=%s error=%r", path, exc)
+            self.log.warning("probe_failed ffprobe 探测失败 path=%s error=%r", path, exc)
             return None
         if proc.returncode != 0:
             self.log.warning(
-                "probe_failed path=%s rc=%s stderr=%s",
+                "probe_failed ffprobe 探测失败 path=%s rc=%s stderr=%s",
                 path,
                 proc.returncode,
                 (proc.stderr or "").strip()[:200],
@@ -251,10 +287,10 @@ class Merger:
         try:
             payload = json.loads(proc.stdout or "{}")
         except ValueError:
-            self.log.warning("probe_failed path=%s reason=bad_json", path)
+            self.log.warning("probe_failed ffprobe 输出不是有效 JSON path=%s reason=bad_json", path)
             return None
         if not isinstance(payload, dict):
-            self.log.warning("probe_failed path=%s reason=bad_payload", path)
+            self.log.warning("probe_failed ffprobe 返回数据结构异常 path=%s reason=bad_payload", path)
             return None
         streams = payload.get("streams") or []
         has_video = any(
@@ -334,16 +370,17 @@ class Merger:
                 and re.search(r"\bfast\b", text) is not None
             )
         except Exception as exc:  # noqa: BLE001 - 探测失败一律按不支持降级
-            self.log.warning("audio_fallback_aac_coder_probe_failed error=%r", exc)
+            self.log.warning("audio_fallback_aac_coder_probe_failed 探测 -aac_coder fast 支持失败 error=%r", exc)
         if not supported:
             self.log.warning(
-                "audio_fallback_aac_coder_unsupported: 当前 ffmpeg 原生 aac 不支持 -aac_coder fast，"
+                "audio_fallback_aac_coder_unsupported 当前 ffmpeg 原生 aac 不支持 -aac_coder fast，"
                 "已降级为默认编码参数（速度较慢，输出仍有效）"
             )
         self._aac_coder_fast_cache = supported
         return supported
 
     def _source_durations(self, clips: Sequence[Clip]) -> Tuple[Optional[float], Optional[str]]:
+        """串行探测各片段时长并累加（probe 结果带缓存）；失败返回 (None, 该片段路径)。"""
         total = 0.0
         for clip in clips:
             result = self.probe(clip.path)
@@ -401,8 +438,9 @@ class Merger:
             return fallback
         return expected
 
-    # -------------------------------------------------------------------- merge
+    # ------------------------------------------------------------------ 合并执行
     def merge(self, clips: Sequence[Clip], target_path: str) -> MergeOutcome:
+        """合并入口：空片段返回 no_clips；单片段直接移动，多片段走 ffmpeg concat。"""
         items = list(clips)
         if not items:
             return MergeOutcome(ok=False, reason="no_clips")
@@ -413,6 +451,11 @@ class Merger:
         return self._concat(items, target, source_bytes)
 
     def _move_single(self, clip: Clip, target: str, source_bytes: int) -> MergeOutcome:
+        """单片段合并：直接 os.replace 移动到目标（不调用 ffmpeg）。
+
+        创建输出目录、目标已存在返回 target_exists、EXDEV 回退 _copy_across_devices；
+        失败记 move_failed 并返回 reason=move_failed:<err>，成功返回 moved_single。
+        """
         out_dir = os.path.dirname(target)
         try:
             os.makedirs(out_dir, exist_ok=True)
@@ -427,7 +470,7 @@ class Merger:
                     raise
                 return self._copy_across_devices(clip, target, source_bytes)
         except OSError as exc:
-            self.log.warning("move_failed source=%s target=%s error=%r", clip.path, target, exc)
+            self.log.warning("move_failed 移动文件失败 source=%s target=%s error=%r", clip.path, target, exc)
             return MergeOutcome(
                 ok=False,
                 reason="move_failed:{0}".format(exc),
@@ -479,6 +522,15 @@ class Merger:
         )
 
     def _concat(self, clips: Sequence[Clip], target: str, source_bytes: int) -> MergeOutcome:
+        """多片段拼接：ffmpeg concat ``-c copy`` 写入 .part，校验通过后原子改名。
+
+        流程：创建输出目录 -> 串行探测源时长 -> 写 concat 列表 -> 探测不兼容音频并
+        仅对音频回退转码（视频始终 copy，支持时追加 -aac_coder fast）-> 执行 ffmpeg ->
+        校验视频流/时长（>=95%）/体积（音频转码批次用 _expected_transcoded_bytes 估算基线，
+        否则用 source_bytes）-> os.replace 成正式名并更新 probe 缓存。
+        失败/异常统一删除 .part 与 concat 列表并保留源文件；OSError 返回 os_error，
+        其他异常清理后重抛；失败原因码见 MergeOutcome。
+        """
         out_dir = os.path.dirname(target)
         part = target + ".part.mp4"
         list_path = target + ".concat.txt"
@@ -531,7 +583,7 @@ class Merger:
                 # 64k + fast 编码器选项控制耗时（1080p 每批明显提速），体积下限用转码阈值。
                 fallback_args = audio_fallback_args(self._supports_aac_coder_fast())
                 self.log.warning(
-                    "audio_transcode_fallback camera_clip=%s codecs=%s args=%s size_tolerance=%s",
+                    "audio_transcode_fallback 触发音频回退转码 camera_clip=%s codecs=%s args=%s size_tolerance=%s",
                     os.path.basename(items_first_path(clips)),
                     ",".join(bad_audio),
                     " ".join(fallback_args),
@@ -542,7 +594,7 @@ class Merger:
                 # 默认关闭：本地归档无需网络渐进播放，避免一次全量重写与峰值空间翻倍
                 cmd.extend(["-movflags", "+faststart"])
             cmd.append(part)
-            self.log.debug("ffmpeg_cmd cmd=%s", " ".join(cmd))
+            self.log.debug("ffmpeg_cmd 执行 ffmpeg 命令 cmd=%s", " ".join(cmd))
             proc = self._runner.run(cmd)
             if proc.returncode != 0:
                 self._remove_file(part)
@@ -614,6 +666,7 @@ class Merger:
 
     @staticmethod
     def _remove_file(path: str) -> None:
+        """静默删除文件（不存在或删除失败均忽略），用于清理 .part/列表临时文件。"""
         try:
             os.unlink(path)
         except FileNotFoundError:
@@ -648,7 +701,7 @@ def cleanup_orphan_temps(
     try:
         cameras = sorted(os.listdir(cameras_root))
     except OSError as exc:
-        log.warning("orphan_cleanup_scan_failed root=%s error=%r", cameras_root, exc)
+        log.warning("orphan_cleanup_scan_failed 扫描孤儿临时文件失败 root=%s error=%r", cameras_root, exc)
         return 0
     for camera in cameras:
         camera_dir = os.path.join(cameras_root, camera)
@@ -684,9 +737,9 @@ def cleanup_orphan_temps(
                 try:
                     os.unlink(path)
                 except OSError as exc:
-                    log.warning("orphan_temp_remove_failed path=%s error=%r", path, exc)
+                    log.warning("orphan_temp_remove_failed 删除孤儿临时文件失败 path=%s error=%r", path, exc)
                     continue
                 removed += 1
                 age_hours = (reference - stat_result.st_mtime) / 3600.0
-                log.info("orphan_temp_removed path=%s age_hours=%.1f", path, age_hours)
+                log.info("orphan_temp_removed 已清理孤儿临时文件 path=%s age_hours=%.1f", path, age_hours)
     return removed

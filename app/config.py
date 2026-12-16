@@ -6,6 +6,8 @@
 QUARANTINE_AFTER_ATTEMPTS <= BATCH_MAX_ATTEMPTS。
 
 本模块无本地依赖，可在包内导入（tests）或容器内扁平导入（/app/config.py）两种布局下工作。
+日志约定：运行日志统一采用“事件键 + 中文简短描述 + key=value 字段”格式，
+内部原因码/状态值保持英文兼容（便于日志检索与工具解析）。
 """
 
 from __future__ import annotations
@@ -65,6 +67,7 @@ class ConfigError(ValueError):
 
 
 def _parse_bool(name: str, raw: str) -> bool:
+    """解析布尔配置（1/true/t/yes/y/on 与 0/false/f/no/n/off，大小写不敏感）；非法抛 ConfigError。"""
     value = str(raw).strip().lower()
     if value in TRUE_VALUES:
         return True
@@ -74,6 +77,7 @@ def _parse_bool(name: str, raw: str) -> bool:
 
 
 def _parse_int(name: str, raw: str, minimum: Optional[int] = None, maximum: Optional[int] = None) -> int:
+    """解析十进制整数并按可选上下界校验；非法抛 ConfigError。"""
     text = str(raw).strip()
     try:
         value = int(text, 10)
@@ -87,6 +91,7 @@ def _parse_int(name: str, raw: str, minimum: Optional[int] = None, maximum: Opti
 
 
 def _parse_float(name: str, raw: str, minimum: Optional[float] = None, maximum: Optional[float] = None) -> float:
+    """解析有限浮点数并按可选上下界校验（拒绝 nan/inf）；非法抛 ConfigError。"""
     text = str(raw).strip()
     try:
         value = float(text)
@@ -110,6 +115,7 @@ def _parse_ratio(name: str, raw: str) -> float:
 
 
 def _parse_str(name: str, raw: str) -> str:
+    """去除首尾空白后的非空字符串；为空抛 ConfigError。"""
     value = str(raw).strip()
     if not value:
         raise ConfigError("{0} 不能为空".format(name))
@@ -117,6 +123,7 @@ def _parse_str(name: str, raw: str) -> str:
 
 
 def _parse_ids(raw: str) -> List[str]:
+    """解析逗号分隔的机位 ID 列表（去空白、去重、保持首次出现顺序）；空串返回空列表。"""
     result: List[str] = []
     for part in str(raw).split(","):
         item = part.strip()
@@ -126,6 +133,12 @@ def _parse_ids(raw: str) -> List[str]:
 
 
 def _apply_config_file(raw: Dict[str, str], path: str) -> Dict[str, str]:
+    """读取 CONFIG_FILE 并合并覆盖到环境变量结果上（JSON 优先）。
+
+    * 文件不存在、读取/解析失败或内容不是 JSON 对象时抛 ConfigError；
+    * 键名统一转大写匹配已知配置，未知键聚合为一条告警日志后忽略（不中断启动）；
+    * 布尔值转为 "true"/"false" 字符串，null 重置为该项默认值，其余转为去空白字符串。
+    """
     if not os.path.isfile(path):
         raise ConfigError("CONFIG_FILE 指定的文件不存在: {0}".format(path))
     try:
@@ -150,13 +163,28 @@ def _apply_config_file(raw: Dict[str, str], path: str) -> Dict[str, str]:
             merged[name] = str(value).strip()
     if unknown:
         # 未知键只提示一次（整个 CONFIG_FILE 聚合一行），不中断启动
-        LOGGER.warning("config_file_unknown_keys keys=%s", ",".join(sorted(unknown)))
+        LOGGER.warning("config_file_unknown_keys 配置文件包含未知键 keys=%s", ",".join(sorted(unknown)))
     return merged
 
 
 @dataclass
 class Config:
-    """运行期配置（全部已校验）。"""
+    """运行期配置（全部已校验）。
+
+    字段按用途分为：
+    * 路径与机位：cameras_root、camera_ids、log_dir、state_dir、config_file；
+    * 调度与扫描：scan_interval_seconds、quiet_period_minutes、max_batches_per_cycle、
+      dry_run、run_once、require_stable_snapshot、camera_date_filter；
+    * 空间与清理：space_safety_factor、min_free_space_gb、cleanup_enabled、cleanup_keep_days；
+    * 合并与校验：faststart、orphan_part_max_age_hours、size_tolerance、
+      audio_transcode_size_tolerance、ffmpeg_bin、ffprobe_bin；
+    * 失败退避与隔离：max_consecutive_failures、failure_backoff_hours、batch_max_attempts、
+      quarantine_after_attempts、max_retries_per_cycle；
+    * 日志：log_level。
+
+    交叉约束（见 __post_init__）：MAX_CONSECUTIVE_FAILURES <= BATCH_MAX_ATTEMPTS，
+    QUARANTINE_AFTER_ATTEMPTS <= BATCH_MAX_ATTEMPTS。
+    """
 
     cameras_root: str = DEFAULT_CAMERAS_ROOT
     camera_ids: List[str] = field(default_factory=list)
@@ -188,7 +216,9 @@ class Config:
     config_file: str = ""
 
     def __post_init__(self) -> None:
-        # 交叉校验：退避阈值与坏源隔离阈值都必须不晚于终态隔离阈值
+        """交叉校验：MAX_CONSECUTIVE_FAILURES 与 QUARANTINE_AFTER_ATTEMPTS 均不得大于
+        BATCH_MAX_ATTEMPTS，否则抛 ConfigError。
+        """
         if self.max_consecutive_failures > self.batch_max_attempts:
             raise ConfigError(
                 "MAX_CONSECUTIVE_FAILURES 不能大于 BATCH_MAX_ATTEMPTS，当前值: {0} > {1}".format(
@@ -204,9 +234,11 @@ class Config:
 
     @property
     def min_free_space_bytes(self) -> int:
+        """最小保留空闲空间（字节）：MIN_FREE_SPACE_GB 按 1 GiB = 1024^3 字节换算后取整。"""
         return int(self.min_free_space_gb * (1024 ** 3))
 
     def as_dict(self) -> Dict[str, Any]:
+        """返回已校验配置的字典快照（仅含配置项，不含 CONFIG_FILE 路径）。"""
         return {
             "cameras_root": self.cameras_root,
             "camera_ids": list(self.camera_ids),
@@ -239,6 +271,11 @@ class Config:
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
+        """按“环境变量 -> 默认值 -> CONFIG_FILE(JSON 优先)”加载并校验配置。
+
+        未设置或为空白的环境变量回退到 DEFAULT_VALUES；CONFIG_FILE 非空时再应用其中的键
+        覆盖环境变量结果；最终由 _build 完成类型解析与校验。
+        """
         source: Mapping[str, str] = os.environ if env is None else env
         raw: Dict[str, str] = {}
         for name, default in DEFAULT_VALUES.items():
@@ -257,6 +294,12 @@ class Config:
 
     @classmethod
     def _build(cls, raw: Dict[str, str]) -> "Config":
+        """把原始字符串配置字典解析为已校验的 Config；非法项抛 ConfigError。
+
+        额外校验：LOG_LEVEL 属于 LOG_LEVELS；CAMERA_DATE_FILTER 为 YYYYMMDD/YYYYMMDDHH
+        或空；FASTSTART=true 时要求 SPACE_SAFETY_FACTOR >= 2.0（+faststart 会全量重写
+        输出，峰值需约两份源大小）。
+        """
         level = _parse_str("LOG_LEVEL", raw["LOG_LEVEL"]).upper()
         if level not in LOG_LEVELS:
             raise ConfigError(

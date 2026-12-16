@@ -103,7 +103,7 @@ docker logs -f --tail=100 xiaomi-archiver          # Ctrl+C 仅退出日志跟�
 
 ## 4. 配置说明
 
-`.env` 位于 `/opt/xiaomi-camera-archiver/.env`（由 `.env.example` 复制）。全部配置在**容器启动时读取一次**：以上所有变量（含 `CONFIG_FILE` 覆盖项）修改后均需 `docker compose up -d`（或 `--force-recreate`）**重建容器**才生效，`docker compose restart` 不会重读 `.env`；仅 `state/`、`logs/` 下运行期文件无需重启即可查看。可选的 `CONFIG_FILE` 指向的 JSON 会覆盖同名环境变量（键名不区分大小写，未知键仅记 `WARN config_file_unknown_keys`，文件必须存在且为 JSON 对象）。空字符串等价默认值；数值/枚举非法时启动失败（退出码 2）；交叉约束：`MAX_CONSECUTIVE_FAILURES` 与 `QUARANTINE_AFTER_ATTEMPTS` 均不得大于 `BATCH_MAX_ATTEMPTS`，否则启动失败（退出码 2）。完整参数说明参见 README 第 3 节。
+`.env` 位于 `/opt/xiaomi-camera-archiver/.env`（由 `.env.example` 复制）。全部配置在**容器启动时读取一次**：以上所有变量（含 `CONFIG_FILE` 覆盖项）修改后均需 `docker compose up -d`（或 `--force-recreate`）**重建容器**才生效，`docker compose restart` 不会重读 `.env`；仅 `state/`、`logs/` 下运行期文件无需重启即可查看。可选的 `CONFIG_FILE` 指向的 JSON 会覆盖同名环境变量（键名不区分大小写，未知键仅记 `WARNING config_file_unknown_keys`，文件必须存在且为 JSON 对象）。空字符串等价默认值；数值/枚举非法时启动失败（退出码 2）；交叉约束：`MAX_CONSECUTIVE_FAILURES` 与 `QUARANTINE_AFTER_ATTEMPTS` 均不得大于 `BATCH_MAX_ATTEMPTS`，否则启动失败（退出码 2）。完整参数说明参见 README 第 3 节。
 
 | 变量 | 默认值 | 作用与调整建议 |
 | --- | --- | --- |
@@ -171,11 +171,11 @@ docker compose run --rm -e DRY_RUN=true -e RUN_ONCE=true xiaomi-archiver
 每批拼接前、全局锁内执行（`app/space.py`，详见 README 第 5 节）：
 
 1. **判定公式**：`required = int(本批源文件总大小 × SPACE_SAFETY_FACTOR)`（默认 1.2）；`need = required + MIN_FREE_SPACE_GB × 1024³`（默认 2 GiB）。可用空间对输出目录 `<CAMERAS_ROOT>/<机位>` 用 `statvfs` 的 `f_bavail × f_frsize` 计算；`可用 >= need` 直接通过，否则进入清理。
-2. **何时清理**：仅当预检不足，且 `CLEANUP_ENABLED=true` 且 `CAMERA_DATE_FILTER` 为空；否则记 `space_insufficient reason=cleanup_disabled`（日期过滤场景轮开始还记 `cleanup_disabled_by_date_filter`）。
+2. **何时清理**：仅当预检不足，且 `CLEANUP_ENABLED=true` 且 `CAMERA_DATE_FILTER` 为空；否则记 `WARNING space_insufficient 空间不足，跳过本批 ... reason=cleanup_disabled`（日期过滤场景轮开始还记 `cleanup_disabled_by_date_filter 日期过滤已强制关闭清理`）。
 3. **清理候选**：只枚举本工具生成的归档，严格匹配 `<机位>/<YYYYMMDD>/<YYYYMMDD>_<HH>.mp4` 或 `_pN.mp4`（`N>=2`、小时 00..23、目录日期与文件名日期一致、三层相对路径）；`_p1`、非法小时、更深层级、非 `.mp4` 以及一切源片段/非本工具命名文件都不算候选。机位范围与 `CAMERA_IDS` 一致（空=自动发现，跳过 `vidio`/隐藏目录）。
 4. **保护边界**：本批源文件、本批目标文件、本轮已成功产出的归档、以及 `mtime >= 本轮开始时刻` 的文件一律跳过（后续批次不会删掉前序批次刚生成的归档）；`CLEANUP_KEEP_DAYS > 0` 时，录制时间（从归档名解析的日期小时）或 mtime 任一不早于 `now(UTC+8) - CLEANUP_KEEP_DAYS` 即受保护。绝不删本批源、未合并片段、机位目录以外的文件。
-5. **清理顺序与逐个删除**：候选按录制时间升序（最旧优先，解析失败回退 mtime）；删前先算 `possible = 当前可用 + 所有未被保护候选大小之和`，若 `possible < need` 记 `INFO cleanup_no_benefit possible=.. need=.. candidates=..` 并**一个都不删**，最终 `WARN space_insufficient reason=insufficient_no_benefit`；否则逐个删除，每删一个重新 `statvfs` 并记 `cleanup_deleted path=.. size=.. freed=.. avail_after=..`，达到 `need` 立即停止；候选耗尽仍不足则 `space_insufficient reason=insufficient`。
-6. **空间不足时行为**：本批不拼接、不写 `.part`、不删源；记 `WARN space_insufficient ...` 与 `WARN batch_abort reason=space_insufficient remaining=N`，**跳过本轮剩余批次**，下一轮重新预检重试；`RUN_ONCE` 下退出码为 1；`statvfs` 失败时 `reason=statvfs_error`，检查挂载与权限。
+5. **清理顺序与逐个删除**：候选按录制时间升序（最旧优先，解析失败回退 mtime）；删前先算 `possible = 当前可用 + 所有未被保护候选大小之和`，若 `possible < need` 记 `INFO cleanup_no_benefit 清理无收益，未删除任何文件 possible=.. need=.. candidates=..` 并**一个都不删**，最终 `WARNING space_insufficient 空间不足，跳过本批 ... reason=insufficient_no_benefit`；否则逐个删除，每删一个重新 `statvfs` 并记 `INFO cleanup_deleted 已删除旧归档 path=.. size=.. freed=.. avail_after=..`，达到 `need` 立即停止；候选耗尽仍不足则 `WARNING space_insufficient 空间不足，跳过本批 ... reason=insufficient`。
+6. **空间不足时行为**：本批不拼接、不写 `.part`、不删源；记 `WARNING space_insufficient 空间不足，跳过本批 ...` 与 `WARNING batch_abort 空间不足，中止本轮剩余批次 reason=space_insufficient remaining=N`，**跳过本轮剩余批次**，下一轮重新预检重试；`RUN_ONCE` 下退出码为 1；`statvfs` 失败时记 `WARNING space_check 空间预检失败 ok=false reason=statvfs_error ...`，检查挂载与权限。
 7. **`CLEANUP_KEEP_DAYS` 语义**：`0`（默认）=关闭天数保护，任何严格匹配的本工具归档都可能是候选（仍按最旧优先）；`>0`=只删录制时间和 mtime 都早于该天数的归档。它不是"自动保留最近 N 天并删除更早全部"的定时清理——**只有空间不足预检失败时才会主动删除归档**。
 
 ## 7. 合并与删除的安全机制
@@ -184,40 +184,40 @@ docker compose run --rm -e DRY_RUN=true -e RUN_ONCE=true xiaomi-archiver
 - **批次顺序与上限**：按 `(小时, 机位)` 从早到晚排序；退避中的组跳过（每轮一条 `INFO batch_backoff count=N` 汇总）、`quarantined` 组不进候选；到期重试组最多选 `MAX_RETRIES_PER_CYCLE`（默认 2）个，剩余 `MAX_BATCHES_PER_CYCLE` 名额留给新批次，防止永久失败组霸占批次预算。
 - **临时文件与原子替换**：多片段合并先写 `<目标>.part.mp4`，列表为 `<目标>.concat.txt`（同目录）；校验全部通过才 `os.replace(.part → 正式名)`。单片段不调 ffmpeg，直接 `os.replace`；跨文件系统 `EXDEV` 时先 `copy2` 到 `<目标>.part.mp4`，大小一致后改名，失败删 `.part` 留源。
 - **校验指标**（`app/merger.py`）：源总时长 = 各源片段 `ffprobe` 时长之和（任一源探测失败/时长为 0 → `merge_failed reason=source_probe_failed:<文件名>`）；输出必须有视频流、`duration > 0` 且 `output_duration >= 源总时长 × 95%`（`DURATION_TOLERANCE=0.95`，不可配），否则 `duration_short`；输出体积：普通批次 `>= 源总大小 × SIZE_TOLERANCE`（默认 0.9）；音频回退转码批次按码率感知计算 `reduction = sum(max(0, 源音频码率 - 64000) × 时长 / 8)`、`expected = source_bytes - reduction`，要求 `output_bytes >= int(expected × AUDIO_TRANSCODE_SIZE_TOLERANCE)`（默认 0.8）；若任一 clip 缺音频码率/时长、字段非有限/非法、估算音频原始字节 `bitrate × duration / 8 > clip.size` 或 `reduction >= source_bytes`，则整批回退 `expected = source_bytes`（绝不返回极小值导致 `minimum_size=0` 关闭检查），否则 `size_short`；其他失败：`probe_output_failed`、`no_video_stream`、`zero_duration`、`ffmpeg_rc:<rc>:<stderr 尾部压缩摘要>`、`os_error:...`、`exception`（如 ffmpeg 超时 3600 秒）；输出目录 realpath 不在 `CAMERAS_ROOT` 之下则 `batch_rejected reason=unsafe_output_dir`。
-- **成功后删源**：仅多片段合并/EXDEV 复制路径逐片段删源；删除前重新 `os.stat`，若 `size` 或 `mtime` 与扫描快照不一致则记 `WARN source_changed_skip` 并**保留该源**（下一轮按迟到片段重新处理）；每删一个记 `source_deleted path=.. size=.. batch=<YYYYMMDD>_<HH>`。随后（合并/移动两条成功路径均执行）若 `<机位>/<YYYYMMDDHH>` 为空且目录名匹配 10 位数字，非递归 `rmdir` 并记 `hour_dir_removed`。
+- **成功后删源**：仅多片段合并/EXDEV 复制路径逐片段删源；删除前重新 `os.stat`，若 `size` 或 `mtime` 与扫描快照不一致则记 `WARNING source_changed_skip` 并**保留该源**（下一轮按迟到片段重新处理）；每删一个记 `source_deleted path=.. size=.. batch=<YYYYMMDD>_<HH>`。随后（合并/移动两条成功路径均执行）若 `<机位>/<YYYYMMDDHH>` 为空且目录名匹配 10 位数字，非递归 `rmdir` 并记 `hour_dir_removed`。
 - **失败保源重试**：任何失败/异常都会删除 `.part` 与 `.concat.txt`，不删任何源；源片段保持原样，后续轮次自动重试。
-- **连续失败退避/终态/隔离**：同一 `(机位,小时)` 每失败一次，`state.json` 中 `failures["<机位>|<YYYYMMDDHH>"].count` 加 1；达到 `MAX_CONSECUTIVE_FAILURES`（默认 5）时记 `ERROR batch_stuck ... next_retry_at=<时间>`，退避时长按 `FAILURE_BACKOFF_HOURS × 2^(count - MAX_CONSECUTIVE_FAILURES)` 指数增长（首次为基准 6 小时，封顶 48 小时）；退避期内每轮汇总记一条 `INFO batch_backoff count=N next_retry_at=..`（不计入每轮批次上限，不调用 ffmpeg）；到期自动重试，成功一次即清零并移除该条记录。失败达 `BATCH_MAX_ATTEMPTS`（默认 6）后标记 `quarantined=true` 并记 `ERROR batch_quarantined`，之后不再自动重试。若失败原因为 `source_probe_failed:<文件名>` 且 count 达 `QUARANTINE_AFTER_ATTEMPTS`（默认 3），把坏片段移到 `<机位>/_quarantine/<YYYYMMDDHH>/<文件名>`（只接受 basename，含 `:` 等路径分隔语义一律拒绝，防路径穿越；扫描跳过 `_quarantine`），记 `WARN source_quarantined` 并清除该组 failures，下一轮以剩余片段作为新候选正常合并；目标已存在同名文件时不覆盖，改为 `<stem>_<YYYYMMDDHHMMSS>[_序号]<ext>` 并记 `WARN source_quarantine_renamed`；同组多个同名 basename 时记 `WARN source_quarantine_ambiguous` 并优先匹配本批小时；隔离成功后若源小时目录已空则回收（`hour_dir_removed`）；移动失败记 `WARN source_quarantine_failed` 并回退常规失败处理（不回收目录）。仅 `source_probe_failed` 触发隔离，`ffmpeg_rc:...` 等其他失败即使达到阈值也不会移动源文件。每轮仅清理本轮实际扫描机位中小时组已消失的 failures key（`INFO failures_pruned`）；`missing_cameras` 机位与不在 `CAMERA_IDS` 白名单内的机位保留其 failures。
-- **锁与单实例**：整轮持有 `STATE_DIR/archiver.lock` 的非阻塞独占 `flock`（覆盖扫描、清理、拼接、删源）；拿不到锁记 `INFO lock_busy path=.. mode=flock` 并跳过本轮。`docker compose run --rm` 实跑临时容器与常驻容器共享 `./state`，**切勿同时运行两个实跑实例**。`DRY_RUN=true` 使用进程内锁（`use_file_lock=False`），不创建/不碰 `archiver.lock`，也不写 `STATE_DIR`。
-- **SIGTERM/SIGINT 清理与状态保存**：收到信号置停止标志、记 `WARN shutdown_requested signal=<n>`、删除当前活动 `.part.mp4` 与 `.concat.txt` 后退出（`SystemExit(0)`），`docker stop` 正常不残留。每批处理完后即保存 state；轮次因信号/异常（`SystemExit`/`KeyboardInterrupt` 等）中断时 `finally` 仍保存 state（failures 的 `count`/`next_retry_at` 不丢失）并释放锁。若被 `SIGKILL`/断电截断，下次非 DRY_RUN 启动时清理超过 `ORPHAN_PART_MAX_AGE_HOURS`（默认 6 小时；0=禁用）的孤儿 `*.part.mp4`/`*.concat.txt`（严格限定 `<机位>/<YYYYMMDD>/` 且目录日期与文件名日期一致，记 `orphan_temp_removed`）。
-- **音频回退转码**：批次中任一片段音频编码不在 MP4 安全集合 `aac/mp3/mp2/ac3/eac3/opus/alac/flac`（`pcm_*` 一律不兼容，如 `pcm_alaw`）时，日志 `audio_transcode_fallback codecs=... args=... size_tolerance=...`，音频改用 `-c:a aac -b:a 64k`（支持时加 `-aac_coder fast`；不支持/探测失败降级并记 `audio_fallback_aac_coder_unsupported`），视频始终 `-c copy`。探测不到音频编码时按兼容处理，保持纯 copy；转码批次的体积校验按源音频码率与 64kbps 目标码率差校正预期体积，避免低码率视频常态输出被误判 `size_short`。
+- **连续失败退避/终态/隔离**：同一 `(机位,小时)` 每失败一次，`state.json` 中 `failures["<机位>|<YYYYMMDDHH>"].count` 加 1；达到 `MAX_CONSECUTIVE_FAILURES`（默认 5）时记 `ERROR batch_stuck ... next_retry_at=<时间>`，退避时长按 `FAILURE_BACKOFF_HOURS × 2^(count - MAX_CONSECUTIVE_FAILURES)` 指数增长（首次为基准 6 小时，封顶 48 小时）；退避期内每轮汇总记一条 `INFO batch_backoff count=N next_retry_at=..`（不计入每轮批次上限，不调用 ffmpeg）；到期自动重试，成功一次即清零并移除该条记录。失败达 `BATCH_MAX_ATTEMPTS`（默认 6）后标记 `quarantined=true` 并记 `ERROR batch_quarantined`，之后不再自动重试。若失败原因为 `source_probe_failed:<文件名>` 且 count 达 `QUARANTINE_AFTER_ATTEMPTS`（默认 3），把坏片段移到 `<机位>/_quarantine/<YYYYMMDDHH>/<文件名>`（只接受 basename，含 `:` 等路径分隔语义一律拒绝，防路径穿越；扫描跳过 `_quarantine`），记 `WARNING source_quarantined` 并清除该组 failures，下一轮以剩余片段作为新候选正常合并；目标已存在同名文件时不覆盖，改为 `<stem>_<YYYYMMDDHHMMSS>[_序号]<ext>` 并记 `WARNING source_quarantine_renamed`；同组多个同名 basename 时记 `WARNING source_quarantine_ambiguous` 并优先匹配本批小时；隔离成功后若源小时目录已空则回收（`hour_dir_removed`）；移动失败记 `WARNING source_quarantine_failed` 并回退常规失败处理（不回收目录）。仅 `source_probe_failed` 触发隔离，`ffmpeg_rc:...` 等其他失败即使达到阈值也不会移动源文件。每轮仅清理本轮实际扫描机位中小时组已消失的 failures key（`INFO failures_pruned`）；`missing_cameras` 机位与不在 `CAMERA_IDS` 白名单内的机位保留其 failures。
+- **锁与单实例**：整轮持有 `STATE_DIR/archiver.lock` 的非阻塞独占 `flock`（覆盖扫描、清理、拼接、删源）；拿不到锁记 `INFO lock_busy 未获取到全局锁，本轮跳过 path=.. mode=flock` 并跳过本轮。`docker compose run --rm` 实跑临时容器与常驻容器共享 `./state`，**切勿同时运行两个实跑实例**。`DRY_RUN=true` 使用进程内锁（`use_file_lock=False`），不创建/不碰 `archiver.lock`，也不写 `STATE_DIR`。
+- **SIGTERM/SIGINT 清理与状态保存**：收到信号置停止标志、记 `WARNING shutdown_requested 收到退出信号 signal=<n>`、删除当前活动 `.part.mp4` 与 `.concat.txt` 后退出（`SystemExit(0)`），`docker stop` 正常不残留。每批处理完后即保存 state；轮次因信号/异常（`SystemExit`/`KeyboardInterrupt` 等）中断时 `finally` 仍保存 state（failures 的 `count`/`next_retry_at` 不丢失）并释放锁。若被 `SIGKILL`/断电截断，下次非 DRY_RUN 启动时清理超过 `ORPHAN_PART_MAX_AGE_HOURS`（默认 6 小时；0=禁用）的孤儿 `*.part.mp4`/`*.concat.txt`（严格限定 `<机位>/<YYYYMMDD>/` 且目录日期与文件名日期一致，记 `orphan_temp_removed`）。
+- **音频回退转码**：批次中任一片段音频编码不在 MP4 安全集合 `aac/mp3/mp2/ac3/eac3/opus/alac/flac`（`pcm_*` 一律不兼容，如 `pcm_alaw`）时，日志 `audio_transcode_fallback 触发音频回退转码 codecs=... args=... size_tolerance=...`，音频改用 `-c:a aac -b:a 64k`（支持时加 `-aac_coder fast`；不支持/探测失败降级并记 `audio_fallback_aac_coder_unsupported`），视频始终 `-c copy`。探测不到音频编码时按兼容处理，保持纯 copy；转码批次的体积校验按源音频码率与 64kbps 目标码率差校正预期体积，避免低码率视频常态输出被误判 `size_short`。
 - **退出码**（`RUN_ONCE=true` 时）：
 
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | DRY_RUN 扫描成功（status=`dry_run`）；或实跑 `status=ok`、`failed=0` 且未 `aborted` |
 | `1` | 运行失败：有批次失败（`failed>0`）、空间不足中止（`aborted`）、`status!=ok`（如 `lock_busy`）、DRY_RUN 未得到 `dry_run` 状态、或单轮内未捕获异常 |
-| `2` | 配置错误/启动校验失败（`ConfigError`、`CAMERAS_ROOT` 缺失/为 `/`/无可用机位、`FASTSTART` 与空间系数冲突等）；错误打印到 stderr，日志 `startup_failed` |
+| `2` | 配置错误/启动校验失败（`ConfigError`、`CAMERAS_ROOT` 缺失/为 `/`/无可用机位、`FASTSTART` 与空间系数冲突等）；错误打印到 stderr，日志 `startup_failed 启动校验失败` |
 
-常驻模式（`RUN_ONCE=false`）下轮内异常只记 `ERROR error mode=loop` 并继续下一轮；收到 SIGTERM/SIGINT 正常退出码为 0；配置/启动校验失败仍为 2（`restart: unless-stopped` 会反复重启，需看日志定位）。
+常驻模式（`RUN_ONCE=false`）下轮内异常只记 `ERROR error 循环轮次异常 mode=loop` 并继续下一轮；收到 SIGTERM/SIGINT 正常退出码为 0；配置/启动校验失败仍为 2（`restart: unless-stopped` 会反复重启，需看日志定位）。
 
 ## 8. 故障排查
 
 ### 8.1 源片段损坏导致 `batch_stuck` / 退避 / 自动隔离（如 `moov atom not found`）
-- 现象：日志出现 `WARN probe_failed path=... stderr=...moov atom not found...` 和/或 `WARN merge_failed ... reason=source_probe_failed:<文件名>`（或 `ffmpeg_rc:...`）；同一 `(机位,小时)` 连续失败达 `MAX_CONSECUTIVE_FAILURES`（默认 5）后出现 `ERROR batch_stuck camera=.. hour=.. failures=.. reason=.. next_retry_at=..`；退避期内每轮汇总一条 `INFO batch_backoff count=N next_retry_at=..`。
-- 自动隔离：若失败原因为 `source_probe_failed:<文件名>` 且该组失败达到 `QUARANTINE_AFTER_ATTEMPTS`（默认 3），程序会把坏片段移到 `<CAMERAS_ROOT>/<机位>/_quarantine/<YYYYMMDDHH>/<文件名>`，记 `WARN source_quarantined camera=.. hour=.. file=.. path=..` 并清除该组 failures，下一轮以剩余片段作为新候选正常合并（扫描会跳过 `_quarantine`）；目标已存在同名文件时改为带时间戳/序号的名字并记 `source_quarantine_renamed` 不覆盖；同组多个同名 basename 时记 `source_quarantine_ambiguous` 并优先匹配本批小时；隔离成功后若源小时目录已空则回收（`hour_dir_removed`）；移动失败时记 `WARN source_quarantine_failed` 并回退常规失败处理。仅 `source_probe_failed` 执行隔离，`ffmpeg_rc:...` 等其他失败不隔离也不移源。失败次数达 `BATCH_MAX_ATTEMPTS`（默认 6）后标记 `quarantined=true` 并记 `ERROR batch_quarantined`，之后不再自动重试。
+- 现象：日志出现 `WARNING probe_failed ffprobe 探测失败 path=... stderr=...moov atom not found...` 和/或 `WARNING merge_failed 合并失败 ... reason=source_probe_failed:<文件名>`（或 `ffmpeg_rc:...`）；同一 `(机位,小时)` 连续失败达 `MAX_CONSECUTIVE_FAILURES`（默认 5）后出现 `ERROR batch_stuck 批次连续失败，进入退避 camera=.. hour=.. failures=.. reason=.. next_retry_at=..`；退避期内每轮汇总一条 `INFO batch_backoff 退避跳过 count=N next_retry_at=..`。
+- 自动隔离：若失败原因为 `source_probe_failed:<文件名>` 且该组失败达到 `QUARANTINE_AFTER_ATTEMPTS`（默认 3），程序会把坏片段移到 `<CAMERAS_ROOT>/<机位>/_quarantine/<YYYYMMDDHH>/<文件名>`，记 `WARNING source_quarantined 已隔离坏源片段 camera=.. hour=.. file=.. path=..` 并清除该组 failures，下一轮以剩余片段作为新候选正常合并（扫描会跳过 `_quarantine`）；目标已存在同名文件时改为带时间戳/序号的名字并记 `source_quarantine_renamed` 不覆盖；同组多个同名 basename 时记 `source_quarantine_ambiguous` 并优先匹配本批小时；隔离成功后若源小时目录已空则回收（`hour_dir_removed`）；移动失败时记 `WARNING source_quarantine_failed 隔离坏源失败 ...` 并回退常规失败处理。仅 `source_probe_failed` 执行隔离，`ffmpeg_rc:...` 等其他失败不隔离也不移源。失败次数达 `BATCH_MAX_ATTEMPTS`（默认 6）后标记 `quarantined=true` 并记 `ERROR batch_quarantined`，之后不再自动重试。
 - 定位：`grep -E 'probe_failed|merge_failed|batch_stuck|batch_backoff|source_quarantined|batch_quarantined' logs/archiver.log | tail -n 50`；再对可疑源片段执行 `ffprobe -v error -show_entries format=duration,size "/media/devmon/sda1-usb-WDC_WD50_00LPVX-/lost+found/share/xiaomi_camera_videos/<机位>/.../<文件名>.mp4"`。
 - 处理：坏片段隔离前不会被删除；隔离后的文件保留在 `<机位>/_quarantine/<YYYYMMDDHH>/` 下供人工核查/删除（不会参与扫描或归档）。若被标记 `quarantined`（非探测失败类永久失败），先修复根因，再停容器并编辑 `state/state.json` 删除 `failures` 中对应的 `"<机位>|<YYYYMMDDHH>"` 条目后启动；隔离移动失败时可人工移出坏文件。
 - 其他合并失败：`size_short`/`duration_short` 多为源截断或参数异常；`probe_output_failed`/`no_video_stream` 检查磁盘与 ffprobe；`ffmpeg_rc` 看日志 stderr 尾部摘要；`batch_rejected reason=unsafe_output_dir` 检查挂载/符号链接/`CAMERAS_ROOT`。
 
 ### 8.2 `space_insufficient` / `insufficient_no_benefit`
-日志：`WARN space_insufficient camera=.. hour=.. required=.. avail=.. min_free=.. freed=.. deleted=.. reason=..`，随后 `WARN batch_abort reason=space_insufficient remaining=N`；本批不拼接、不删源，本轮剩余批次跳过，下一轮再试。按 `reason` 处理（同时用 `df -h /media/devmon/sda1-usb-WDC_WD50_00LPVX-` 核对，确认 `MIN_FREE_SPACE_GB`/`SPACE_SAFETY_FACTOR` 未过高、`CLEANUP_KEEP_DAYS` 未过大）：
+日志：`WARNING space_insufficient 空间不足，跳过本批 camera=.. hour=.. required=.. avail=.. min_free=.. freed=.. deleted=.. reason=..`，随后 `WARNING batch_abort 空间不足，中止本轮剩余批次 reason=space_insufficient remaining=N`；本批不拼接、不删源，本轮剩余批次跳过，下一轮再试。按 `reason` 处理（同时用 `df -h /media/devmon/sda1-usb-WDC_WD50_00LPVX-` 核对，确认 `MIN_FREE_SPACE_GB`/`SPACE_SAFETY_FACTOR` 未过高、`CLEANUP_KEEP_DAYS` 未过大）：
 - `cleanup_disabled`：`CLEANUP_ENABLED=false` 或 `CAMERA_DATE_FILTER` 非空；确认是否验证模式，生产需允许清理时保持 `CLEANUP_ENABLED=true` 且清空 `CAMERA_DATE_FILTER`。
-- `insufficient_no_benefit`：之前有 `INFO cleanup_no_benefit possible=.. need=.. candidates=..`；删光所有未被保护候选仍不够，因此一个都没删。需扩容或手动释放磁盘，并检查 `CLEANUP_KEEP_DAYS` 是否保护了大部分归档、或有非本工具文件占盘。
+- `insufficient_no_benefit`：之前有 `INFO cleanup_no_benefit 清理无收益，未删除任何文件 possible=.. need=.. candidates=..`；删光所有未被保护候选仍不够，因此一个都没删。需扩容或手动释放磁盘，并检查 `CLEANUP_KEEP_DAYS` 是否保护了大部分归档、或有非本工具文件占盘。
 - `insufficient`：已按序删除一些候选（见 `cleanup_deleted`）仍不足，同样需扩容或释放空间。
 - `statvfs_error`：目录/挂载异常或权限问题，检查 `df -h` 与挂载。
 
 ### 8.3 `lock_busy`
-- 现象：`INFO lock_busy path=/app/state/archiver.lock mode=flock`，本轮直接跳过；`RUN_ONCE` 下返回 1。
+- 现象：`INFO lock_busy 未获取到全局锁，本轮跳过 path=/app/state/archiver.lock mode=flock`，本轮直接跳过；`RUN_ONCE` 下返回 1。
 - 原因：另一实跑实例（常驻容器与 `docker compose run` 临时容器、或旧进程未退出）持有 `./state/archiver.lock`。
 - 排查：`docker compose ps -a`、`docker ps -a | grep -i xiaomi`、`ps aux | grep '[m]ain.py'`；停掉多余实跑容器或等待当前轮结束（`docker compose stop` 优雅退出并释放锁）。不要手工删锁文件，`flock` 随进程退出自动释放；确认无进程持锁仍报错则检查 `state/` 权限/可写性。
 
@@ -300,6 +300,16 @@ ffprobe -v error -show_entries format=duration,size:stream=codec_type,codec_name
 ├── 607ea4c67336/                    # 1080p：<YYYYMMDDHH>/<MM>M<SS>S_<epoch10>.mp4 源片段；<YYYYMMDD>/<YYYYMMDD>_<HH>[_pN].mp4 归档；_quarantine/<YYYYMMDDHH>/ 损坏源隔离区
 ├── E4AAECF565A0/                    # 4K：00_<start14>_<end14>.mp4 源片段（扁平）；<YYYYMMDD>/<YYYYMMDD>_<HH>[_pN].mp4 归档
 └── vidio/                           # 默认跳过
+```
+
+> 日志行格式：`时间 级别 事件键 中文简短描述 key=value...`。事件键、字段名/字段值、`reason=` 原因码与状态值保持英文不变（下表按事件键检索），事件键后的消息正文为中文。示例：
+
+```text
+2026-12-16 12:00:01 INFO startup 启动配置 dry_run=false run_once=false interval=300 quiet=120 factor=1.2 min_free_gb=2.0 cleanup=true keep_days=0 max_batches=5 filter= level=INFO
+2026-12-16 12:00:01 INFO tz_selfcheck 时区自检 offset=+08:00 now_local=2026-12-16 12:00:01
+2026-12-16 12:00:02 INFO scan_summary 扫描汇总 cameras=2 files=120 groups=24 unparsable=0 hint_mismatch=0 hour_dir_mismatch=0 missing_cameras=0
+2026-12-16 12:00:02 INFO merge_done 合并完成 camera=607ea4c67336 hour=2025121409 clips=30 source_bytes=.. output_bytes=.. source_duration=.. output_duration=.. audio_transcoded=false audio_codecs=aac size_tolerance=0.90 target=..
+2026-12-16 12:00:03 WARNING batch_abort 空间不足，中止本轮剩余批次 reason=space_insufficient remaining=2
 ```
 
 | 日志键 | 级别 | 说明 |

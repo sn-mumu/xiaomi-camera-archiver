@@ -2,7 +2,31 @@
 
 本文档记录 xiaomi-camera-archiver 的版本变更。版本按日期倒序排列；镜像标签为 `armhf.<版本号>`。
 
-> 版本说明：代码包内 `app/__init__.py` 的 `__version__` 仍为 `1.0.0`；本条目版本 `26.12.16.2` 对应本次发布的镜像标签 `armhf.26.12.16.2`。项目基线为仓库首个提交（Initial commit, 2026-12-15），此前无历史发布版本，未虚构其他版本记录。
+> 版本说明：本文档按日期/版本倒序记录发布历史，最新版本为 `26.12.3`（对应镜像标签 `armhf.26.12.3`），其下为历史条目（如 `26.12.16.2`）。代码包内 `app/__init__.py` 的 `__version__` 仍为 `1.0.0`；项目基线为仓库首个提交（Initial commit, 2026-12-15），未虚构其他版本记录。
+
+## [26.12.3] - 2026-12-16（镜像 tag `armhf.26.12.3`）
+
+> 版本说明：代码包内 `app/__init__.py` 的 `__version__` 仍为 `1.0.0`；本条目版本 `26.12.3` 对应本次发布的镜像标签 `armhf.26.12.3`。
+
+### Added
+
+- **中文注释与文档字符串**：为 `app/` 下 `config.py`、`naming.py`、`planner.py`、`space.py`、`store.py`、`merger.py`、`main.py` 补充模块级日志约定说明与类/关键函数/核心逻辑的中文 docstring/注释，覆盖 Config 字段与交叉约束及加载优先级、命名解析与归档规则、扫描与可合并判定、空间预检/保护集/清理策略、全局锁/状态存储/心跳、ffprobe/ffmpeg 合并校验与临时文件管理、启动校验/单轮与常驻流程及坏源隔离等；仅添加或改进注释与文档字符串，未修改任何逻辑、常量、接口、正则、异常前缀、状态键、顺序或行为。
+
+### Changed
+
+- **日志消息中文化**：运行日志统一为“事件键 + 中文简短描述 + key=value 字段”格式；事件键、字段名/字段值、`reason=` 原因码、内部原因码与状态值（如 `source_probe_failed:<文件名>`、`size_short:...`、`ffmpeg_rc:...`、`unsafe_filename:...`、`space_insufficient`、`unsafe_output_dir`、`archive_name_exhausted`、`statvfs_error`、`bad_json`、`not_object` 等）保持英文兼容；参数数量/顺序、日志级别、调用次数与触发条件不变；英文分节注释同步改为中文。
+- **测试同步**：拆分 `tests/test_main.py` 中受影响的 `batch_backoff`/`source_quarantined` 相邻子串断言，并新增 `merge_done` 中文正文断言；`tests/test_config.py` 新增 `config_file_unknown_keys` 中文正文断言。
+- **文档同步**：更新 `README.md`、`USAGE.md` 的日志行格式说明、示例日志与日志键表说明（补一句事件键/字段/原因码保持英文、消息正文为中文）；事件键不变，既有 grep 命令与日志键表保留。`.env.example` 无实际日志示例未改动；`Dockerfile`/`docker-compose.yml` 未改动。
+
+### Verification
+
+- `python -m compileall -q app tests`：通过（退出码 0）。
+- `python -m unittest discover -s tests`：共 **137 项全部通过、无跳过**（含真实 ffmpeg/ffprobe 集成测试，约 2.7 秒）。
+
+### 升级与部署注意
+
+- 日志事件键与字段格式未变，既有 grep 命令、日志分析脚本与监控规则继续有效；仅事件键后的消息正文为中文。
+- 发布镜像标签：`armhf.26.12.3`。
 
 ## [26.12.16.2] - 2026-12-16（镜像 tag `armhf.26.12.16.2`）
 

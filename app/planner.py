@@ -5,6 +5,8 @@
 * 可合并需要同时满足：静默期已过（含小时结束后静默期）、组内最新 mtime 已静默、
   以及该组 (size, mtime) 与上一轮扫描快照完全一致（首次见到的组只记基线）。
 * 批次按小时从早到晚排序。
+日志约定：运行日志统一采用“事件键 + 中文简短描述 + key=value 字段”格式，
+内部原因码/状态值保持英文兼容（便于日志检索与工具解析）。
 """
 
 from __future__ import annotations
@@ -30,42 +32,53 @@ Signature = Tuple[Tuple[str, int, float], ...]
 
 @dataclass
 class ClipGroup:
+    """同一机位同一小时键（YYYYMMDDHH）的片段集合。"""
+
     camera_id: str
     hour: str
     clips: List[Clip] = field(default_factory=list)
 
     @property
     def day(self) -> str:
+        """日期部分 YYYYMMDD。"""
         return self.hour[:8]
 
     @property
     def hour_of_day(self) -> str:
+        """两位小时 HH。"""
         return self.hour[8:10]
 
     @property
     def start(self) -> datetime:
+        """组内最早录制开始时间。"""
         return min(clip.start for clip in self.clips)
 
     @property
     def total_size(self) -> int:
+        """组内片段总字节数。"""
         return sum(int(clip.size) for clip in self.clips)
 
     @property
     def latest_mtime(self) -> float:
+        """组内最新 mtime（epoch 秒）。"""
         return max(float(clip.mtime) for clip in self.clips)
 
     @property
     def hour_start(self) -> datetime:
+        """小时键对应的小时起始 naive datetime（UTC+8）。"""
         return datetime.strptime(self.hour, "%Y%m%d%H")
 
     @property
     def hour_end(self) -> datetime:
+        """小时结束时间（hour_start + 1 小时）。"""
         return self.hour_start + timedelta(hours=1)
 
     def sorted_clips(self) -> List[Clip]:
+        """按 (录制开始时间, 路径) 排序的片段列表。"""
         return sorted(self.clips, key=lambda clip: (clip.start, clip.path))
 
     def signature(self) -> Signature:
+        """组稳定性签名：排序后的 (path, size, mtime) 元组，用于两轮快照比较。"""
         return tuple(
             (clip.path, int(clip.size), float(clip.mtime)) for clip in self.sorted_clips()
         )
@@ -73,17 +86,20 @@ class ClipGroup:
 
 @dataclass
 class ScanOutcome:
-    groups: Dict[GroupKey, ClipGroup] = field(default_factory=dict)
-    file_counts: Dict[str, int] = field(default_factory=dict)
-    unparsable: Dict[str, int] = field(default_factory=dict)
-    hint_mismatch: Dict[str, int] = field(default_factory=dict)
-    hour_dir_mismatch: Dict[str, int] = field(default_factory=dict)
-    missing_cameras: List[str] = field(default_factory=list)
+    """一轮扫描的结果汇总。"""
+
+    groups: Dict[GroupKey, ClipGroup] = field(default_factory=dict)  # (camera_id, hour) -> 片段组
+    file_counts: Dict[str, int] = field(default_factory=dict)  # 各机位成功解析的片段数
+    unparsable: Dict[str, int] = field(default_factory=dict)  # 各机位无法解析的文件数
+    hint_mismatch: Dict[str, int] = field(default_factory=dict)  # 各机位 HD 分/秒提示不一致数
+    hour_dir_mismatch: Dict[str, int] = field(default_factory=dict)  # 各机位父小时目录与解析小时不一致数
+    missing_cameras: List[str] = field(default_factory=list)  # 目录缺失的机位
     # 本轮实际存在并完成扫描的机位（missing_cameras 与未在白名单内的机位不包含）
     scanned_cameras: List[str] = field(default_factory=list)
 
     @property
     def total_files(self) -> int:
+        """本轮成功解析的文件总数（file_counts 之和）。"""
         return sum(self.file_counts.values())
 
 
@@ -113,7 +129,7 @@ def _iter_files(camera_dir: str) -> Iterator[Tuple[str, os.DirEntry]]:
         with os.scandir(camera_dir) as iterator:
             entries = sorted(iterator, key=lambda item: item.name)
     except OSError as exc:
-        LOGGER.warning("scan_error camera_dir=%s error=%r", camera_dir, exc)
+        LOGGER.warning("scan_error 扫描机位目录失败 camera_dir=%s error=%r", camera_dir, exc)
         return
     for entry in entries:
         try:
@@ -126,7 +142,7 @@ def _iter_files(camera_dir: str) -> Iterator[Tuple[str, os.DirEntry]]:
                     with os.scandir(entry.path) as sub_iterator:
                         sub_entries = sorted(sub_iterator, key=lambda item: item.name)
                 except OSError as exc:
-                    LOGGER.warning("scan_error camera_dir=%s error=%r", entry.path, exc)
+                    LOGGER.warning("scan_error 扫描机位目录失败 camera_dir=%s error=%r", entry.path, exc)
                     continue
                 for sub_entry in sub_entries:
                     try:
@@ -139,10 +155,17 @@ def _iter_files(camera_dir: str) -> Iterator[Tuple[str, os.DirEntry]]:
 
 
 def _bump(counter: Dict[str, int], camera_id: str, amount: int = 1) -> None:
+    """给计数器字典中指定机位累加计数（默认 +1）。"""
     counter[camera_id] = counter.get(camera_id, 0) + amount
 
 
 def _scan_camera(camera_dir: str, camera_id: str, outcome: ScanOutcome) -> None:
+    """扫描单个机位目录并填充 ScanOutcome。
+
+    跳过隐藏文件/本工具产物/归档命名；stat 失败记 warning 并跳过；文件名无法解析
+    计入 unparsable；成功片段计数，并统计 hint_mismatch 与父小时目录不一致
+    （后者额外记 DEBUG），按 (camera_id, hour_key) 归入对应 ClipGroup。
+    """
     for _dir_path, entry in _iter_files(camera_dir):
         name = entry.name
         if naming.is_skipped_file_name(name):
@@ -150,7 +173,7 @@ def _scan_camera(camera_dir: str, camera_id: str, outcome: ScanOutcome) -> None:
         try:
             stat_result = entry.stat(follow_symlinks=False)
         except OSError as exc:
-            LOGGER.warning("stat_failed path=%s error=%r", entry.path, exc)
+            LOGGER.warning("stat_failed 读取文件状态失败 path=%s error=%r", entry.path, exc)
             continue
         clip = naming.clip_from_path(camera_id, entry.path, stat_result)
         if clip is None:
@@ -162,7 +185,7 @@ def _scan_camera(camera_dir: str, camera_id: str, outcome: ScanOutcome) -> None:
         if clip.parent_hour is not None and clip.parent_hour != clip.hour_key:
             _bump(outcome.hour_dir_mismatch, camera_id)
             LOGGER.debug(
-                "hour_dir_mismatch_file path=%s dir_hour=%s parsed_hour=%s",
+                "hour_dir_mismatch_file 文件所在小时目录与解析小时不一致 path=%s dir_hour=%s parsed_hour=%s",
                 clip.path,
                 clip.parent_hour,
                 clip.hour_key,
@@ -176,7 +199,11 @@ def _scan_camera(camera_dir: str, camera_id: str, outcome: ScanOutcome) -> None:
 
 
 def scan(cameras_root: str, camera_ids: Optional[Sequence[str]] = None) -> ScanOutcome:
-    """扫描一轮。机位根不存在时抛 FileNotFoundError，由调用方记录 ERROR。"""
+    """扫描一轮。机位根不存在时抛 FileNotFoundError，由调用方记录 ERROR。
+
+    camera_ids 为空时自动发现机位；目录不存在的机位记入 missing_cameras，
+    实际扫描的机位记入 scanned_cameras；结束后按机位聚合告警小时目录不一致。
+    """
     if not os.path.isdir(cameras_root):
         raise FileNotFoundError("机位根目录不存在: {0}".format(cameras_root))
     outcome = ScanOutcome()
@@ -190,7 +217,7 @@ def scan(cameras_root: str, camera_ids: Optional[Sequence[str]] = None) -> ScanO
         _scan_camera(camera_dir, camera_id, outcome)
     for camera_id in sorted(outcome.hour_dir_mismatch):
         LOGGER.warning(
-            "hour_dir_mismatch camera=%s count=%d",
+            "hour_dir_mismatch 小时目录与解析小时不一致 camera=%s count=%d",
             camera_id,
             outcome.hour_dir_mismatch[camera_id],
         )
@@ -201,6 +228,7 @@ class Planner:
     """维护进程内 (size, mtime) 快照，用于两轮稳定性判定。"""
 
     def __init__(self, quiet_period_minutes: int) -> None:
+        """记录静默期分钟数并初始化跨轮快照表（key=(camera_id, hour) -> signature）。"""
         self.quiet_period_minutes = int(quiet_period_minutes)
         self._snapshots: Dict[GroupKey, Signature] = {}
 
@@ -218,6 +246,7 @@ class Planner:
         return stable
 
     def is_mergeable(self, group: ClipGroup, now: datetime, stable_keys: Set[GroupKey]) -> bool:
+        """判定批次本轮是否可合并：先要求两轮快照一致（stable_keys），再满足时间条件。"""
         key: GroupKey = (group.camera_id, group.hour)
         if key not in stable_keys:
             return False
@@ -240,6 +269,7 @@ class Planner:
         now: datetime,
         stable_keys: Set[GroupKey],
     ) -> List[ClipGroup]:
+        """筛选本轮可合并批次（is_mergeable），按 (hour_start, camera_id) 升序排序。"""
         selected = [
             group for group in groups.values() if self.is_mergeable(group, now, stable_keys)
         ]
@@ -256,12 +286,14 @@ class Planner:
 
 
 def matches_date_filter(hour: str, date_filter: str) -> bool:
+    """判断小时键是否以日期过滤前缀开头（YYYYMMDD 或 YYYYMMDDHH）；空过滤返回 True。"""
     if not date_filter:
         return True
     return hour.startswith(date_filter)
 
 
 def filter_by_date(groups: Dict[GroupKey, ClipGroup], date_filter: str) -> Dict[GroupKey, ClipGroup]:
+    """按 CAMERA_DATE_FILTER 过滤分组字典；空过滤返回浅拷贝。"""
     if not date_filter:
         return dict(groups)
     return {

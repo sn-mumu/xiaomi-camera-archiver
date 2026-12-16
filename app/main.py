@@ -28,6 +28,8 @@
 兼容两种运行布局：
 * 容器内：``COPY app/ /app/`` 后的扁平布局，``python3 -u /app/main.py``；
 * 包内：单元测试 ``import app.main``。
+日志约定：运行日志统一采用“事件键 + 中文简短描述 + key=value 字段”格式，
+内部原因码/状态值保持英文兼容（便于日志检索与工具解析）。
 """
 
 from __future__ import annotations
@@ -63,10 +65,18 @@ MAX_FAILURE_BACKOFF_HOURS = 48
 
 
 def bool_text(value: bool) -> str:
+    """将布尔值转为日志字段值（小写 "true"/"false"），保持日志格式兼容。"""
     return "true" if value else "false"
 
 
 def setup_logging(config: Config) -> logging.Logger:
+    """配置根 logger（xiaomi-camera-archiver，不向上传播）。
+
+    清空旧 handlers 后挂载两路输出：stdout StreamHandler 与 LOG_DIR/archiver.log
+    轮转文件（10MB × 5，UTF-8）。固定 formatter 为
+    "%(asctime)s %(levelname)s %(message)s"（datefmt 固定），不改级别名与格式；
+    日志文件打开失败仅告警并继续使用 stdout。
+    """
     logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(getattr(logging, config.log_level, logging.INFO))
     logger.propagate = False
@@ -93,7 +103,7 @@ def setup_logging(config: Config) -> logging.Logger:
         file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
     except OSError as exc:
-        logger.warning("log_file_unavailable dir=%s error=%r", config.log_dir, exc)
+        logger.warning("log_file_unavailable 日志文件不可用 dir=%s error=%r", config.log_dir, exc)
     return logger
 
 
@@ -101,6 +111,10 @@ class Runtime:
     """跨轮保持的对象（扫描快照、时长缓存、状态）。"""
 
     def __init__(self, config: Config, log: logging.Logger) -> None:
+        """按配置构造跨轮复用组件（Planner/SpaceManager/Merger/StateStore/Heartbeat/GlobalLock）。
+
+        dry_run 时 GlobalLock 降级为进程内锁不写盘；同时初始化停止标志与首轮候选日志标记。
+        """
         self.config = config
         self.log = log
         self.planner = planner.Planner(config.quiet_period_minutes)
@@ -124,7 +138,7 @@ class Runtime:
         self.startup_candidates_logged = False
 
 
-# ------------------------------------------------------------------ startup
+# ---------------------------------------------------------------- 启动阶段
 def _startup_check(config: Config) -> Tuple[Optional[str], List[str]]:
     """启动前置校验。返回 (错误描述 | None, 实际扫描的机位列表)。
 
@@ -159,7 +173,7 @@ def _install_signal_handlers(runtime: Runtime) -> None:
 
     def _handle(signum: int, _frame: Any) -> None:
         runtime.stop_requested = True
-        runtime.log.warning("shutdown_requested signal=%s", signum)
+        runtime.log.warning("shutdown_requested 收到退出信号 signal=%s", signum)
         runtime.merger.cleanup_active_temps()
         raise SystemExit(0)
 
@@ -170,7 +184,7 @@ def _install_signal_handlers(runtime: Runtime) -> None:
         try:
             signal.signal(signum, _handle)
         except (ValueError, OSError, RuntimeError):
-            runtime.log.debug("signal_handler_unavailable signal=%s", name)
+            runtime.log.debug("signal_handler_unavailable 无法注册信号处理器 signal=%s", name)
 
 
 def run_once_exit_code(config: Config, result: Dict[str, Any]) -> int:
@@ -190,18 +204,21 @@ def run_once_exit_code(config: Config, result: Dict[str, Any]) -> int:
     return 0
 
 
-# ------------------------------------------------------------------ helpers
+# ---------------------------------------------------------------- 辅助函数
 def _batch_state_key(batch: planner.ClipGroup) -> str:
+    """批次在 state.failures 中的键："<camera_id>|<YYYYMMDDHH>"。"""
     return "{0}|{1}".format(batch.camera_id, batch.hour)
 
 
 def _format_epoch(epoch: Optional[float]) -> str:
+    """把 epoch 秒格式化为 UTC+8 ISO 字符串（YYYY-MM-DDTHH:MM:SS）；空值返回 "none"。"""
     if not epoch:
         return "none"
     return naming.epoch_to_local(float(epoch)).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _is_within_root(path: str, root_real: str) -> bool:
+    """判断路径规范化后是否位于 root_real 目录内（含 root 本身）；跨盘符等返回 False。"""
     try:
         return os.path.commonpath([os.path.abspath(path), root_real]) == root_real
     except ValueError:
@@ -209,7 +226,10 @@ def _is_within_root(path: str, root_real: str) -> bool:
 
 
 def _cleanup_empty_hour_dirs(config: Config, log: logging.Logger, batch: planner.ClipGroup) -> None:
-    """1080p 源目录删空后，若目录名匹配 ^\\d{10}$ 且为空则删除该层目录（非递归）。"""
+    """1080p 源目录删空后，若目录名匹配 ^\\d{10}$ 且为空则删除该层目录（非递归）。
+
+    仅处理 <机位>/<YYYYMMDDHH> 这一层并去重；删除成功记 info，失败仅记 debug。
+    """
     seen: List[str] = []
     root = os.path.abspath(config.cameras_root)
     for clip in batch.clips:
@@ -226,9 +246,9 @@ def _cleanup_empty_hour_dirs(config: Config, log: logging.Logger, batch: planner
         try:
             if os.path.isdir(path) and not os.listdir(path):
                 os.rmdir(path)
-                log.info("hour_dir_removed path=%s", path)
+                log.info("hour_dir_removed 已回收空小时目录 path=%s", path)
         except OSError as exc:
-            log.debug("hour_dir_remove_failed path=%s error=%r", path, exc)
+            log.debug("hour_dir_remove_failed 回收空小时目录失败 path=%s error=%r", path, exc)
 
 
 def _quarantine_bad_source(
@@ -242,6 +262,7 @@ def _quarantine_bad_source(
     只接受 basename（拒绝路径分隔符/``..``/冒号等），防止 reason 内容造成路径穿越；
     目标已存在时不覆盖，在扩展名前加时间戳/序号生成唯一文件名并记录日志；
     同组多个同名 basename 时记录 warning 并优先选择 ``hour_key == batch.hour`` 的片段。
+    os.replace 移动失败会抛出 OSError，由调用方回退常规失败处理。
     """
     logger = log or logging.getLogger(LOGGER_NAME)
     name = str(filename or "").strip()
@@ -265,7 +286,7 @@ def _quarantine_bad_source(
         if preferred:
             source_clip = preferred[0]
         logger.warning(
-            "source_quarantine_ambiguous camera=%s hour=%s file=%s matches=%d chosen=%s",
+            "source_quarantine_ambiguous 隔离源片段存在同名歧义 camera=%s hour=%s file=%s matches=%d chosen=%s",
             batch.camera_id,
             batch.hour,
             name,
@@ -295,7 +316,7 @@ def _quarantine_bad_source(
         else:
             raise OSError("quarantine_name_exhausted:{0}".format(name))
         logger.warning(
-            "source_quarantine_renamed camera=%s hour=%s file=%s path=%s",
+            "source_quarantine_renamed 隔离目标重名，已改名保存 camera=%s hour=%s file=%s path=%s",
             batch.camera_id,
             batch.hour,
             name,
@@ -331,7 +352,13 @@ def _process_batch(
     protect_mtime_since: float,
     now: datetime,
 ) -> Dict[str, Any]:
-    """处理一个批次。返回 status=merged/failed/space_insufficient。"""
+    """处理单个批次，返回 status=merged/failed/space_insufficient 及统计字段。
+
+    流程：校验输出目录位于 CAMERAS_ROOT 内（防符号链接逃逸）-> 选择归档名 ->
+    空间预检（日期过滤激活时强制关闭清理）-> 合并 -> 成功后删源（删前复核
+    size/mtime，变化则跳过）-> 回收空小时目录。失败原因码保持英文兼容
+    （unsafe_output_dir/archive_name_exhausted/exception/合并或空间 decision.reason）。
+    """
     log = runtime.log
     camera_dir = os.path.join(config.cameras_root, batch.camera_id)
     day = batch.day
@@ -342,7 +369,7 @@ def _process_batch(
     output_real = os.path.realpath(camera_dir)
     if output_real == root_real or not _is_within_root(output_real, root_real):
         log.error(
-            "batch_rejected camera=%s hour=%s reason=unsafe_output_dir dir=%s",
+            "batch_rejected 输出目录不安全，拒绝该批次 camera=%s hour=%s reason=unsafe_output_dir dir=%s",
             batch.camera_id,
             batch.hour,
             camera_dir,
@@ -358,7 +385,7 @@ def _process_batch(
     try:
         target_name = naming.choose_archive_name(camera_dir, day, hour)
     except RuntimeError as exc:
-        log.warning("batch_skipped camera=%s hour=%s reason=archive_name_exhausted error=%r", batch.camera_id, batch.hour, exc)
+        log.warning("batch_skipped 跳过批次：归档命名耗尽 camera=%s hour=%s reason=archive_name_exhausted error=%r", batch.camera_id, batch.hour, exc)
         return {
             "status": "failed",
             "reason": "archive_name_exhausted",
@@ -384,7 +411,7 @@ def _process_batch(
         camera_ids=config.camera_ids or None,
     )
     log.info(
-        "space_check camera=%s hour=%s required=%d avail_before=%d avail_after=%d min_free=%d ok=%s cleanup=%s freed=%d",
+        "space_check 空间预检结果 camera=%s hour=%s required=%d avail_before=%d avail_after=%d min_free=%d ok=%s cleanup=%s freed=%d",
         batch.camera_id,
         batch.hour,
         required,
@@ -397,7 +424,7 @@ def _process_batch(
     )
     if not decision.ok:
         log.warning(
-            "space_insufficient camera=%s hour=%s required=%d avail=%d min_free=%d freed=%d deleted=%d reason=%s",
+            "space_insufficient 空间不足，跳过本批 camera=%s hour=%s required=%d avail=%d min_free=%d freed=%d deleted=%d reason=%s",
             batch.camera_id,
             batch.hour,
             required,
@@ -416,7 +443,7 @@ def _process_batch(
         }
 
     log.info(
-        "merge_start camera=%s hour=%s clips=%d bytes=%d target=%s",
+        "merge_start 开始合并 camera=%s hour=%s clips=%d bytes=%d target=%s",
         batch.camera_id,
         batch.hour,
         len(batch.clips),
@@ -427,7 +454,7 @@ def _process_batch(
         outcome = runtime.merger.merge(batch.clips, target_path)
     except Exception as exc:  # noqa: BLE001 - 单批异常不能拖垮整轮
         log.warning(
-            "merge_failed camera=%s hour=%s reason=exception error=%r", batch.camera_id, batch.hour, exc
+            "merge_failed 合并失败 camera=%s hour=%s reason=exception error=%r", batch.camera_id, batch.hour, exc
         )
         return {
             "status": "failed",
@@ -438,7 +465,7 @@ def _process_batch(
         }
     if not outcome.ok:
         log.warning(
-            "merge_failed camera=%s hour=%s reason=%s target=%s",
+            "merge_failed 合并失败 camera=%s hour=%s reason=%s target=%s",
             batch.camera_id,
             batch.hour,
             outcome.reason,
@@ -453,7 +480,7 @@ def _process_batch(
         }
 
     log.info(
-        "merge_done camera=%s hour=%s clips=%d source_bytes=%d output_bytes=%d "
+        "merge_done 合并完成 camera=%s hour=%s clips=%d source_bytes=%d output_bytes=%d "
         "source_duration=%.2f output_duration=%.2f audio_transcoded=%s audio_codecs=%s "
         "size_tolerance=%.2f target=%s",
         batch.camera_id,
@@ -481,11 +508,11 @@ def _process_batch(
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                log.warning("source_delete_failed path=%s error=%r", clip.path, exc)
+                log.warning("source_delete_failed 删除源片段失败 path=%s error=%r", clip.path, exc)
                 continue
             if int(stat_result.st_size) != int(clip.size) or float(stat_result.st_mtime) != float(clip.mtime):
                 log.warning(
-                    "source_changed_skip path=%s scanned_size=%d scanned_mtime=%.3f size=%d mtime=%.3f",
+                    "source_changed_skip 源片段已变化，跳过删除 path=%s scanned_size=%d scanned_mtime=%.3f size=%d mtime=%.3f",
                     clip.path,
                     clip.size,
                     clip.mtime,
@@ -498,11 +525,11 @@ def _process_batch(
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                log.warning("source_delete_failed path=%s error=%r", clip.path, exc)
+                log.warning("source_delete_failed 删除源片段失败 path=%s error=%r", clip.path, exc)
                 continue
             deleted += 1
             log.info(
-                "source_deleted path=%s size=%d batch=%s_%s",
+                "source_deleted 已删除源片段 path=%s size=%d batch=%s_%s",
                 clip.path,
                 int(clip.size),
                 day,
@@ -528,10 +555,15 @@ def _log_dry_run_summary(
     mergeable: List[planner.ClipGroup],
     waiting: int,
 ) -> None:
+    """干跑汇总输出（只读不改盘）。
+
+    记录总体统计、各机位文件数、按时间可合并的批次样本（首轮 mergeable 为空时
+    退回 eligible 并标 stable=false）、空间预检与截断提示。
+    """
     log = runtime.log
     eligible = runtime.planner.eligible_batches(groups, naming.now_local())
     log.info(
-        "dry_run_summary dry_run=true cameras=%d files=%d groups=%d mergeable=%d waiting=%d time_eligible=%d filter=%s cleanup=%s",
+        "dry_run_summary 干跑汇总 dry_run=true cameras=%d files=%d groups=%d mergeable=%d waiting=%d time_eligible=%d filter=%s cleanup=%s",
         len(outcome.file_counts),
         outcome.total_files,
         len(groups),
@@ -542,12 +574,12 @@ def _log_dry_run_summary(
         bool_text(config.cleanup_enabled and not config.camera_date_filter),
     )
     for camera_id in sorted(outcome.file_counts):
-        log.info("dry_run_camera camera=%s files=%d", camera_id, outcome.file_counts[camera_id])
+        log.info("dry_run_camera 干跑机位 camera=%s files=%d", camera_id, outcome.file_counts[camera_id])
     available: Optional[int] = None
     try:
         available = runtime.space.available(config.cameras_root)
     except OSError as exc:
-        log.warning("space_check ok=unknown reason=statvfs_error error=%r", exc)
+        log.warning("space_check 空间预检失败 ok=unknown reason=statvfs_error error=%r", exc)
     need_free = config.min_free_space_bytes
     # 首轮所有组都只记基线，严格可合并数为 0；此时退回展示"按时间已可合并"的批次，
     # 并标注 stable=false，便于观察实跑后的预期行为（绝不写盘）。
@@ -562,7 +594,7 @@ def _log_dry_run_summary(
             target_name = "unavailable"
         required = int(batch.total_size * config.space_safety_factor)
         log.info(
-            "dry_run_batch camera=%s hour=%s clips=%d bytes=%d required=%d stable=%s target=%s",
+            "dry_run_batch 干跑批次 camera=%s hour=%s clips=%d bytes=%d required=%d stable=%s target=%s",
             batch.camera_id,
             batch.hour,
             len(batch.clips),
@@ -573,7 +605,7 @@ def _log_dry_run_summary(
         )
         if available is not None:
             log.info(
-                "dry_run_space camera=%s hour=%s required=%d avail=%d min_free=%d sufficient=%s",
+                "dry_run_space 干跑空间预检 camera=%s hour=%s required=%d avail=%d min_free=%d sufficient=%s",
                 batch.camera_id,
                 batch.hour,
                 required,
@@ -582,12 +614,16 @@ def _log_dry_run_summary(
                 bool_text(available >= required + need_free),
             )
     if len(pool) > len(sample):
-        log.info("dry_run_batch_truncated shown=%d total=%d", len(sample), len(pool))
+        log.info("dry_run_batch_truncated 干跑批次列表已截断 shown=%d total=%d", len(sample), len(pool))
 
 
 def run_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
+    """单轮入口：非阻塞获取全局锁；拿不到记 lock_busy 并返回 status=lock_busy。
+
+    获取成功后执行 _run_locked_round，并在 finally 释放锁。
+    """
     if not runtime.lock.acquire():
-        runtime.log.info("lock_busy path=%s mode=%s", runtime.lock.path, runtime.lock.mode)
+        runtime.log.info("lock_busy 未获取到全局锁，本轮跳过 path=%s mode=%s", runtime.lock.path, runtime.lock.mode)
         return {"status": "lock_busy"}
     try:
         return _run_locked_round(config, runtime)
@@ -596,6 +632,13 @@ def run_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
 
 
 def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
+    """持锁执行一轮。
+
+    流程：心跳（非干跑）/清理 probe 缓存 -> 加载状态 -> 检查机位根并扫描 -> 刷新快照、
+    日期过滤与可合并判定 -> 干跑汇总直接返回 -> 清理失效失败记录 -> 过滤已隔离与
+    退避中批次并按重试配额选取 -> 逐批处理（每批保存状态）-> 汇总统计写 cycle_done；
+    中断/异常在 finally 保存状态。
+    """
     log = runtime.log
     now = naming.now_local()
     round_started_epoch = time.time()
@@ -606,12 +649,12 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
     state = runtime.state.load()
 
     if not os.path.isdir(config.cameras_root):
-        log.error("error event=missing_cameras_root path=%s", config.cameras_root)
+        log.error("error 未找到机位根目录 event=missing_cameras_root path=%s", config.cameras_root)
         return {"status": "missing_root"}
 
     outcome = planner.scan(config.cameras_root, config.camera_ids)
     log.info(
-        "scan_summary cameras=%d files=%d groups=%d unparsable=%d hint_mismatch=%d hour_dir_mismatch=%d missing_cameras=%d",
+        "scan_summary 扫描汇总 cameras=%d files=%d groups=%d unparsable=%d hint_mismatch=%d hour_dir_mismatch=%d missing_cameras=%d",
         len(outcome.file_counts),
         outcome.total_files,
         len(outcome.groups),
@@ -622,17 +665,17 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
     )
     if not getattr(runtime, "startup_candidates_logged", False):
         runtime.startup_candidates_logged = True
-        log.info("startup_archive_candidates candidates=%d", len(outcome.groups))
+        log.info("startup_archive_candidates 启动归档候选数 candidates=%d", len(outcome.groups))
     if outcome.missing_cameras:
         log.warning(
-            "missing_cameras cameras=%s count=%d",
+            "missing_cameras 部分机位缺失 cameras=%s count=%d",
             ",".join(outcome.missing_cameras),
             len(outcome.missing_cameras),
         )
     for camera_id in sorted(outcome.unparsable):
         count = outcome.unparsable[camera_id]
         if count:
-            log.info("unparsable_files camera=%s count=%d", camera_id, count)
+            log.info("unparsable_files 无法解析的文件 camera=%s count=%d", camera_id, count)
 
     stable_keys = runtime.planner.refresh(outcome.groups)
     groups = planner.filter_by_date(outcome.groups, config.camera_date_filter)
@@ -643,7 +686,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
         mergeable = runtime.planner.eligible_batches(groups, now)
     waiting = max(0, len(groups) - len(mergeable))
     log.info(
-        "batch_plan candidates=%d mergeable=%d waiting=%d limit=%d filter=%s stable_required=%s",
+        "batch_plan 批次计划 candidates=%d mergeable=%d waiting=%d limit=%d filter=%s stable_required=%s",
         len(groups),
         len(mergeable),
         waiting,
@@ -664,7 +707,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
 
     if config.camera_date_filter:
         log.warning(
-            "cleanup_disabled_by_date_filter filter=%s", config.camera_date_filter
+            "cleanup_disabled_by_date_filter 日期过滤已强制关闭清理 filter=%s", config.camera_date_filter
         )
 
     stats = state["stats"]
@@ -693,7 +736,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
     for key in stale_keys:
         failures.pop(key, None)
     if stale_keys:
-        log.info("failures_pruned count=%d", len(stale_keys))
+        log.info("failures_pruned 已清理失效失败记录 count=%d", len(stale_keys))
 
     merged = 0
     failed = 0
@@ -731,7 +774,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
                 eligible.append((batch, False))
         if backoff_skipped:
             log.info(
-                "batch_backoff count=%d next_retry_at=%s",
+                "batch_backoff 退避跳过 count=%d next_retry_at=%s",
                 backoff_skipped,
                 _format_epoch(nearest_retry_at),
             )
@@ -791,7 +834,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
                         )
                     except Exception as exc:  # noqa: BLE001 - 隔离失败回退常规失败处理
                         log.warning(
-                            "source_quarantine_failed camera=%s hour=%s file=%s error=%r",
+                            "source_quarantine_failed 隔离坏源失败 camera=%s hour=%s file=%s error=%r",
                             batch.camera_id,
                             batch.hour,
                             bad_name,
@@ -801,7 +844,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
                         failures.pop(key, None)
                         quarantined_source = True
                         log.warning(
-                            "source_quarantined camera=%s hour=%s file=%s path=%s",
+                            "source_quarantined 已隔离坏源片段 camera=%s hour=%s file=%s path=%s",
                             batch.camera_id,
                             batch.hour,
                             bad_name,
@@ -818,7 +861,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
                         )
                         entry["next_retry_at"] = round_started_epoch + backoff_hours * 3600
                         log.error(
-                            "batch_stuck camera=%s hour=%s failures=%d reason=%s next_retry_at=%s",
+                            "batch_stuck 批次连续失败，进入退避 camera=%s hour=%s failures=%d reason=%s next_retry_at=%s",
                             batch.camera_id,
                             batch.hour,
                             entry["count"],
@@ -828,7 +871,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
                     if entry["count"] >= config.batch_max_attempts:
                         entry["quarantined"] = True
                         log.error(
-                            "batch_quarantined camera=%s hour=%s key=%s failures=%d last_reason=%s",
+                            "batch_quarantined 批次达到终态隔离 camera=%s hour=%s key=%s failures=%d last_reason=%s",
                             batch.camera_id,
                             batch.hour,
                             key,
@@ -838,7 +881,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
             elif status == "space_insufficient":
                 aborted = True
                 log.warning(
-                    "batch_abort reason=space_insufficient remaining=%d",
+                    "batch_abort 空间不足，中止本轮剩余批次 reason=space_insufficient remaining=%d",
                     max(0, len(selected) - index - 1),
                 )
             _save_progress()
@@ -848,7 +891,7 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
         _save_progress()
         finalized = True
         log.info(
-            "cycle_done merged=%d failed=%d deleted=%d bytes_archived=%d bytes_freed=%d backoff=%d aborted=%s stopped=%s",
+            "cycle_done 本轮完成 merged=%d failed=%d deleted=%d bytes_archived=%d bytes_freed=%d backoff=%d aborted=%s stopped=%s",
             merged,
             failed,
             deleted,
@@ -873,8 +916,9 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
 
 
 def _log_startup(config: Config, log: logging.Logger) -> None:
+    """记录启动摘要：配置、保护参数（关闭两轮稳定性时告警）、路径与时区自检。"""
     log.info(
-        "startup dry_run=%s run_once=%s interval=%d quiet=%d factor=%s min_free_gb=%s cleanup=%s keep_days=%d max_batches=%d filter=%s level=%s",
+        "startup 启动配置 dry_run=%s run_once=%s interval=%d quiet=%d factor=%s min_free_gb=%s cleanup=%s keep_days=%d max_batches=%d filter=%s level=%s",
         bool_text(config.dry_run),
         bool_text(config.run_once),
         config.scan_interval_seconds,
@@ -888,7 +932,7 @@ def _log_startup(config: Config, log: logging.Logger) -> None:
         config.log_level,
     )
     log.info(
-        "startup_guards stability_required=%s faststart=%s max_consecutive_failures=%d backoff_hours=%d "
+        "startup_guards 启动保护参数 stability_required=%s faststart=%s max_consecutive_failures=%d backoff_hours=%d "
         "orphan_part_max_age_hours=%d size_tolerance=%s audio_transcode_size_tolerance=%s",
         bool_text(config.require_stable_snapshot),
         bool_text(config.faststart),
@@ -902,11 +946,11 @@ def _log_startup(config: Config, log: logging.Logger) -> None:
         # 两轮 (size, mtime) 一致性默认开启，仅在生产常驻下有效；
         # 关闭后仍要求"小时结束 + QUIET_PERIOD"与组内最新 mtime 静默。
         log.warning(
-            "stability_required=false 跳过两轮快照一致性校验（单轮/冒烟模式），"
+            "stability_required=false 已跳过两轮快照一致性校验（单轮/冒烟模式），"
             "仍要求小时结束+QUIET_PERIOD 与组内最新 mtime 静默"
         )
     log.info(
-        "startup_paths cameras_root=%s camera_ids=%s log_dir=%s state_dir=%s config_file=%s",
+        "startup_paths 启动路径 cameras_root=%s camera_ids=%s log_dir=%s state_dir=%s config_file=%s",
         config.cameras_root,
         ",".join(config.camera_ids) if config.camera_ids else "auto",
         config.log_dir,
@@ -915,12 +959,18 @@ def _log_startup(config: Config, log: logging.Logger) -> None:
     )
     # 时区自检：全部"当前时间"统一固定 UTC+8，避免依赖宿主机/容器时区
     log.info(
-        "tz_selfcheck offset=+08:00 now_local=%s",
+        "tz_selfcheck 时区自检 offset=+08:00 now_local=%s",
         naming.now_local().strftime("%Y-%m-%dT%H:%M:%S"),
     )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """程序入口：加载配置 -> 初始化日志 -> 启动校验 -> 构造 Runtime/信号/启动日志/清理孤儿临时文件。
+
+    * 配置错误或启动校验失败：stderr 打印原因并返回退出码 2；
+    * RUN_ONCE=true：执行单轮并返回 run_once_exit_code（异常记日志返回 1）；
+    * 常驻模式：循环执行 run_round，单轮异常记日志不退出；KeyboardInterrupt 返回 0。
+    """
     try:
         config = Config.from_env()
     except ConfigError as exc:
@@ -930,30 +980,30 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     error, cameras = _startup_check(config)
     if error:
-        log.error("startup_failed reason=%s", error)
+        log.error("startup_failed 启动校验失败 reason=%s", error)
         print("[xiaomi-camera-archiver] 启动校验失败: {0}".format(error), file=sys.stderr)
         return 2
 
     runtime = Runtime(config, log)
     _install_signal_handlers(runtime)
     _log_startup(config, log)
-    log.info("startup_cameras cameras=%s count=%d", ",".join(cameras), len(cameras))
+    log.info("startup_cameras 启动扫描机位 cameras=%s count=%d", ",".join(cameras), len(cameras))
     if not config.dry_run:
         removed = merger.cleanup_orphan_temps(
             config.cameras_root, config.orphan_part_max_age_hours, now_epoch=time.time(), log=log
         )
         if removed:
-            log.info("orphan_temp_cleanup_done removed=%d", removed)
+            log.info("orphan_temp_cleanup_done 启动孤儿临时文件清理完成 removed=%d", removed)
 
     if config.run_once:
         try:
             result = run_round(config, runtime)
         except Exception as exc:  # noqa: BLE001 - 单轮模式异常直接非 0 退出
-            log.error("error mode=run_once error=%r\n%s", exc, traceback.format_exc())
+            log.error("error 单轮运行异常 mode=run_once error=%r\n%s", exc, traceback.format_exc())
             return 1
         exit_code = run_once_exit_code(config, result)
         log.info(
-            "run_once_done status=%s merged=%s failed=%s aborted=%s exit_code=%d",
+            "run_once_done 单轮运行结束 status=%s merged=%s failed=%s aborted=%s exit_code=%d",
             result.get("status"),
             result.get("merged", 0),
             result.get("failed", 0),
@@ -967,10 +1017,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 run_round(config, runtime)
             except Exception as exc:  # noqa: BLE001 - 常驻模式不允许退出
-                log.error("error mode=loop error=%r\n%s", exc, traceback.format_exc())
+                log.error("error 循环轮次异常 mode=loop error=%r\n%s", exc, traceback.format_exc())
             time.sleep(config.scan_interval_seconds)
     except KeyboardInterrupt:
-        log.info("shutdown reason=keyboard_interrupt")
+        log.info("shutdown 收到键盘中断退出 reason=keyboard_interrupt")
         return 0
 
 

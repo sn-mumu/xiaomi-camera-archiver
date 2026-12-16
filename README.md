@@ -29,7 +29,7 @@
 - 另有空目录 `vidio/mi_4k`，默认跳过 `vidio`。
 - 损坏源隔离目录 `<机位>/_quarantine/<YYYYMMDDHH>/` 仅在 `source_probe_failed:<文件名>` 反复失败达 `QUARANTINE_AFTER_ATTEMPTS` 时由程序写入；扫描、归档与清理都会跳过该目录。目标已存在同名文件时不覆盖，改用带时间戳/序号的新文件名（记 `source_quarantine_renamed`）；同组多个同名 basename 时记 `source_quarantine_ambiguous` 并优先匹配本批小时。隔离成功后若源小时目录已空则回收（`hour_dir_removed`）。
 - **UTC+8 固定偏移**：1080p 的 epoch 用 `1970-01-01 + epoch秒 + 8h` 直接换算为本地 naive 时间，不依赖容器 tzdata（中国无夏令时）。
-- 若 1080p 文件的父目录名是 `YYYYMMDDHH` 但与解析出的小时不一致，记 `WARN hour_dir_mismatch`，**以解析值为准**。
+- 若 1080p 文件的父目录名是 `YYYYMMDDHH` 但与解析出的小时不一致，记 `WARNING hour_dir_mismatch`，**以解析值为准**。
 - 录制是事件触发的，时间轴有大量空档（空小时、空天、连续稀疏日都真实存在）。程序不会为缺口生成占位、也不会等待不存在的片段；空档不产生任何日志噪音。
 
 ### 归档命名
@@ -72,13 +72,13 @@
 ```
 
 - **快照语义**：默认 `REQUIRE_STABLE_SNAPSHOT=true`，本轮首次见到的组只记基线、不合并；重启后首轮同理。下一次扫描 `(size, mtime)` 完全一致才算稳定，因此"上传倒灌"的那一批不会被提前合并。该两轮稳定性只对生产常驻模式有意义；单轮冒烟可设 `REQUIRE_STABLE_SNAPSHOT=false`，此时仍强制要求"小时结束 + QUIET_PERIOD"与组内最新 mtime 静默。
-- **空间不足**：`WARN space_insufficient` 后跳过本批，且本轮剩余批次全部跳过，下一轮重试；**绝不强行拼接**。若把所有未被保护的候选删光仍不够，则一个都不删（`insufficient_no_benefit`）。
+- **空间不足**：`WARNING space_insufficient` 后跳过本批，且本轮剩余批次全部跳过，下一轮重试；**绝不强行拼接**。若把所有未被保护的候选删光仍不够，则一个都不删（`insufficient_no_benefit`）。
 - **锁覆盖整轮**：扫描、清理、拼接、删除都在锁内；`DRY_RUN` 使用进程内锁（不落盘锁文件），互斥语义**仅同进程内**有效。
 - **信号与残留**：注册 `SIGTERM/SIGINT`，收到后置停止标志、删除当前 `.part`/`.concat.txt`、保存 state 并退出（`docker stop` 不残留）；每批处理完后即保存 state，轮次因任意异常/中断退出时 `finally` 仍保存（失败计数与 `next_retry_at` 不丢失）；ffmpeg 超时/键盘中断等同样会清理 `.part` 与列表。
 - **启动自愈**：启动时扫描归档目录（严格限定 `<机位>/<YYYYMMDD>/` 且文件名匹配本工具归档命名），删除超过 `ORPHAN_PART_MAX_AGE_HOURS` 的孤儿 `*.part.mp4`/`*.concat.txt`；DRY_RUN 不执行。
 - **连续失败退避与终态**：同一 `(机位, 小时)` 每次失败 `count` 加 1；达到 `MAX_CONSECUTIVE_FAILURES` 后记 `ERROR batch_stuck`，并按指数退避 `FAILURE_BACKOFF_HOURS × 2^(count - MAX_CONSECUTIVE_FAILURES)`（首次为基准值，封顶 48 小时）写入 `next_retry_at`，到期自动重试；达到 `BATCH_MAX_ATTEMPTS` 后标记 `quarantined=true` 并记 `ERROR batch_quarantined`（含 `key`/`failures`/`last_reason`），此后不再自动重试；成功一次即清零。
 - **重试配额**：每轮到期且处于 `failures` 中的重试组最多选 `MAX_RETRIES_PER_CYCLE` 个（默认 2），组内仍按小时排序；剩余 `MAX_BATCHES_PER_CYCLE` 名额留给新批次，防止永久失败组饿死正常队列；`quarantined` 组不进入候选。
-- **损坏源隔离**：失败原因为 `source_probe_failed:<文件名>` 且该组达到 `QUARANTINE_AFTER_ATTEMPTS`（默认 3）时，将该片段移到 `<机位>/_quarantine/<YYYYMMDDHH>/<文件名>`（只接受 basename，防路径穿越；含 `:` 等路径分隔语义一律拒绝，扫描时跳过 `_quarantine`），记 `WARN source_quarantined` 并清除该组 `failures`，下一轮以剩余片段作为新候选正常合并；移动失败（文件不存在/权限等）记 `WARN source_quarantine_failed` 并回退常规失败处理，不会回收小时目录。目标已存在同名文件时不静默覆盖，改为 `<stem>_<YYYYMMDDHHMMSS>[_序号]<ext>` 并记 `WARN source_quarantine_renamed`；同组存在多个同名 basename 时记 `WARN source_quarantine_ambiguous` 并优先匹配 `hour_key == batch.hour`。隔离成功后若源 `YYYYMMDDHH` 小时目录已空则回收（`hour_dir_removed`）。仅 `source_probe_failed` 触发隔离，`ffmpeg_rc:...` 等其他失败即使达到阈值也不会移动源文件。
+- **损坏源隔离**：失败原因为 `source_probe_failed:<文件名>` 且该组达到 `QUARANTINE_AFTER_ATTEMPTS`（默认 3）时，将该片段移到 `<机位>/_quarantine/<YYYYMMDDHH>/<文件名>`（只接受 basename，防路径穿越；含 `:` 等路径分隔语义一律拒绝，扫描时跳过 `_quarantine`），记 `WARNING source_quarantined` 并清除该组 `failures`，下一轮以剩余片段作为新候选正常合并；移动失败（文件不存在/权限等）记 `WARNING source_quarantine_failed` 并回退常规失败处理，不会回收小时目录。目标已存在同名文件时不静默覆盖，改为 `<stem>_<YYYYMMDDHHMMSS>[_序号]<ext>` 并记 `WARNING source_quarantine_renamed`；同组存在多个同名 basename 时记 `WARNING source_quarantine_ambiguous` 并优先匹配 `hour_key == batch.hour`。隔离成功后若源 `YYYYMMDDHH` 小时目录已空则回收（`hour_dir_removed`）。仅 `source_probe_failed` 触发隔离，`ffmpeg_rc:...` 等其他失败即使达到阈值也不会移动源文件。
 - **状态清理**：每轮仅清理**本轮实际扫描过**的机位中、小时组已不存在的 `failures` key（记 `INFO failures_pruned count=N`）；`missing_cameras` 中的机位与未包含在 `CAMERA_IDS` 白名单内的机位保留其失败记录，避免临时不可达或子集运行丢失状态。
 - 单轮内异常被捕获并记 `ERROR`，常驻模式继续下一轮；`RUN_ONCE` 模式按结果返回退出码（见下）。
 
@@ -129,7 +129,7 @@
 - 数值/枚举非法时**启动即退出**并打印明确错误（退出码 2）。
 - 交叉约束（启动即校验，直接构造 `Config` 同样生效）：`MAX_CONSECUTIVE_FAILURES > BATCH_MAX_ATTEMPTS` 或 `QUARANTINE_AFTER_ATTEMPTS > BATCH_MAX_ATTEMPTS` 均抛 `ConfigError`（退出码 2）。
 - 环境变量为空字符串等价于使用默认值。
-- `CONFIG_FILE` 中出现未知键时记一条 `WARN config_file_unknown_keys`（聚合一行），不阻断启动。
+- `CONFIG_FILE` 中出现未知键时记一条 `WARNING config_file_unknown_keys`（聚合一行），不阻断启动。
 - **启动校验（退出码 2）**：`CAMERAS_ROOT` 必须存在、不能是文件系统根 `/`、且至少包含一个机位目录（或 `CAMERA_IDS` 指定目录至少存在一个）。启动日志打印实际扫描的机位列表（`startup_cameras`）；归档候选数（`startup_archive_candidates`）由首轮扫描记录一次（不再在启动时额外做一次全盘扫描）。
 - `RUN_ONCE=true` 退出码：`DRY_RUN` 成功返回 0；实跑全部成功返回 0；出现 failed>0、`aborted`（空间不足中止）或 status!=ok 返回 1；配置/启动校验失败返回 2。
 - 时区：所有"当前时间"统一使用固定 UTC+8（`naming.now_local()`/`epoch_to_local`），不依赖宿主机/容器时区；启动日志打印一次 `tz_selfcheck`。
@@ -193,17 +193,31 @@ docker compose up -d
 4. **保护集**：本批源文件、本批目标文件、**本轮已成功产出的归档**、以及 mtime >= 本轮开始时刻的文件，一律跳过（同一轮后续批次不会删掉前序批次刚生成的归档）；
 5. 按**录制时间升序**（解析失败回退 mtime）从最早开始，逐个删除；
 6. **无收益保护**：先计算 `possible = 可用 + Σ未被保护候选大小`，若 `possible < 需求` 则一个都不删，返回 `insufficient_no_benefit`（避免白删）；
-7. **每删一个重新 statvfs**，日志 `cleanup_deleted path=.. size=.. freed=.. avail_after=..`；
+7. **每删一个重新 statvfs**，日志 `cleanup_deleted 已删除旧归档 path=.. size=.. freed=.. avail_after=..`；
 8. 满足即停止；`CLEANUP_KEEP_DAYS>0` 时"录制时间 >= cutoff 或 mtime >= cutoff"任一成立即保护；
 9. 绝不删除：本批源文件、任何未合并片段、非本工具命名的文件、机位目录之外的文件、DRY_RUN 下的任何文件；`CAMERA_DATE_FILTER` 非空时完全不清理；
-10. 候选耗尽仍不足 -> `WARN space_insufficient`，跳过本批并跳过本轮剩余批次，下一轮重试。
+10. 候选耗尽仍不足 -> `WARNING space_insufficient`，跳过本批并跳过本轮剩余批次，下一轮重试。
 
 ---
 
 ## 6. 日志与排障
 
 - 双输出：stdout + 滚动文件 `LOG_DIR/archiver.log`（`RotatingFileHandler`，10MB × 5）。
-- 行格式：`时间 级别 key=value...`，关键事件键：
+- 行格式：`时间 级别 事件键 中文简短描述 key=value...`。**事件键、字段名/字段值、`reason=` 原因码与状态值一律保持英文**（供代码、测试、grep 与性能分析工具解析），仅事件键后的消息正文为中文。示例：
+
+```text
+2026-12-16 12:00:01 INFO startup 启动配置 dry_run=false run_once=false interval=300 quiet=120 factor=1.2 min_free_gb=2.0 cleanup=true keep_days=0 max_batches=5 filter= level=INFO
+2026-12-16 12:00:01 INFO tz_selfcheck 时区自检 offset=+08:00 now_local=2026-12-16 12:00:01
+2026-12-16 12:00:02 INFO batch_plan 批次计划 candidates=3 mergeable=1 waiting=2 limit=5 filter= stable_required=true
+2026-12-16 12:00:02 INFO merge_start 开始合并 camera=607ea4c67336 hour=2025121409 clips=30 bytes=.. target=..
+2026-12-16 12:00:02 INFO merge_done 合并完成 camera=607ea4c67336 hour=2025121409 clips=30 source_bytes=.. output_bytes=.. source_duration=.. output_duration=.. audio_transcoded=false audio_codecs=aac size_tolerance=0.90 target=..
+2026-12-16 12:00:02 INFO source_deleted 已删除源片段 path=.. size=.. batch=20251214_09
+2026-12-16 12:00:03 INFO cleanup_deleted 已删除旧归档 path=.. size=.. freed=.. avail_after=..
+2026-12-16 12:00:03 WARNING space_insufficient 空间不足，跳过本批 camera=.. hour=.. required=.. avail=.. min_free=.. freed=0 deleted=0 reason=cleanup_disabled
+2026-12-16 12:00:03 WARNING batch_abort 空间不足，中止本轮剩余批次 reason=space_insufficient remaining=2
+```
+
+- 关键事件键：
 
 | 键 | 含义 |
 | --- | --- |

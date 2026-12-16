@@ -270,6 +270,7 @@ class MergeOrchestrationTest(OrchestrationTestBase):
 
         log = self.log_text()
         self.assertIn("merge_done", log)
+        self.assertIn("merge_done 合并完成", log)
         # merge_done 记录音频转码与体积阈值（无音频源：未转码、用默认 90% 阈值）
         self.assertIn("audio_transcoded=false", log)
         self.assertIn("size_tolerance=0.90", log)
@@ -675,7 +676,9 @@ class BackoffTest(OrchestrationTestBase):
         with open(state_path, "r", encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["stats"]["batches_backoff"], 1)
         log = self.log_text()
-        self.assertIn("INFO batch_backoff count=1", log)
+        self.assertIn("INFO batch_backoff", log)
+        self.assertIn("退避跳过", log)
+        self.assertIn("count=1", log)
         self.assertNotIn("WARNING batch_backoff", log)
 
         # 到期后自动重试；成功则清零
@@ -922,7 +925,8 @@ class SourceQuarantineTest(OrchestrationTestBase):
         self.assertTrue(os.path.exists(dest))
         self.assertTrue(os.path.exists(good))
         log = self.log_text()
-        self.assertIn("source_quarantined camera={0} hour={1} file={2}".format(CAMERA, HOUR12, self.BAD), log)
+        self.assertIn("source_quarantined 已隔离坏源片段", log)
+        self.assertIn("camera={0} hour={1} file={2}".format(CAMERA, HOUR12, self.BAD), log)
         self.assertNotIn(key, self.read_state()["failures"])
 
         # 剩余片段作为新候选：下一轮记基线，再下一轮单片段归档
@@ -950,7 +954,7 @@ class SourceQuarantineTest(OrchestrationTestBase):
         self.assertTrue(os.path.exists(bad))
         log = self.log_text()
         self.assertIn("source_quarantine_failed", log)
-        self.assertNotIn("source_quarantined camera=", log)
+        self.assertNotIn("source_quarantined", log)
         entry = self.read_state()["failures"][key]
         self.assertEqual(entry["count"], 1)
         self.assertEqual(entry["last_reason"], "source_probe_failed:{0}".format(self.BAD))
