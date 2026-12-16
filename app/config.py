@@ -2,6 +2,8 @@
 
 所有配置项均来自环境变量，可选用 CONFIG_FILE 指向的 JSON 文件覆盖（JSON 优先）。
 任何数值/枚举非法都抛出 ConfigError，由入口打印明确错误并以非 0 退出码退出。
+交叉约束：MAX_CONSECUTIVE_FAILURES <= BATCH_MAX_ATTEMPTS，
+QUARANTINE_AFTER_ATTEMPTS <= BATCH_MAX_ATTEMPTS。
 
 本模块无本地依赖，可在包内导入（tests）或容器内扁平导入（/app/config.py）两种布局下工作。
 """
@@ -43,6 +45,9 @@ DEFAULT_VALUES: Dict[str, str] = {
     "FASTSTART": "false",
     "MAX_CONSECUTIVE_FAILURES": "5",
     "FAILURE_BACKOFF_HOURS": "6",
+    "BATCH_MAX_ATTEMPTS": "6",
+    "QUARANTINE_AFTER_ATTEMPTS": "3",
+    "MAX_RETRIES_PER_CYCLE": "2",
     "ORPHAN_PART_MAX_AGE_HOURS": "6",
     "SIZE_TOLERANCE": "0.9",
     "AUDIO_TRANSCODE_SIZE_TOLERANCE": "0.8",
@@ -168,6 +173,9 @@ class Config:
     faststart: bool = False
     max_consecutive_failures: int = 5
     failure_backoff_hours: int = 6
+    batch_max_attempts: int = 6
+    quarantine_after_attempts: int = 3
+    max_retries_per_cycle: int = 2
     orphan_part_max_age_hours: int = 6
     size_tolerance: float = 0.9
     audio_transcode_size_tolerance: float = 0.8
@@ -178,6 +186,21 @@ class Config:
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
     config_file: str = ""
+
+    def __post_init__(self) -> None:
+        # 交叉校验：退避阈值与坏源隔离阈值都必须不晚于终态隔离阈值
+        if self.max_consecutive_failures > self.batch_max_attempts:
+            raise ConfigError(
+                "MAX_CONSECUTIVE_FAILURES 不能大于 BATCH_MAX_ATTEMPTS，当前值: {0} > {1}".format(
+                    self.max_consecutive_failures, self.batch_max_attempts
+                )
+            )
+        if self.quarantine_after_attempts > self.batch_max_attempts:
+            raise ConfigError(
+                "QUARANTINE_AFTER_ATTEMPTS 不能大于 BATCH_MAX_ATTEMPTS，当前值: {0} > {1}".format(
+                    self.quarantine_after_attempts, self.batch_max_attempts
+                )
+            )
 
     @property
     def min_free_space_bytes(self) -> int:
@@ -200,6 +223,9 @@ class Config:
             "faststart": self.faststart,
             "max_consecutive_failures": self.max_consecutive_failures,
             "failure_backoff_hours": self.failure_backoff_hours,
+            "batch_max_attempts": self.batch_max_attempts,
+            "quarantine_after_attempts": self.quarantine_after_attempts,
+            "max_retries_per_cycle": self.max_retries_per_cycle,
             "orphan_part_max_age_hours": self.orphan_part_max_age_hours,
             "size_tolerance": self.size_tolerance,
             "audio_transcode_size_tolerance": self.audio_transcode_size_tolerance,
@@ -267,6 +293,9 @@ class Config:
             faststart=faststart,
             max_consecutive_failures=_parse_int("MAX_CONSECUTIVE_FAILURES", raw["MAX_CONSECUTIVE_FAILURES"], 1, 1000),
             failure_backoff_hours=_parse_int("FAILURE_BACKOFF_HOURS", raw["FAILURE_BACKOFF_HOURS"], 0, 8760),
+            batch_max_attempts=_parse_int("BATCH_MAX_ATTEMPTS", raw["BATCH_MAX_ATTEMPTS"], 1, 1000),
+            quarantine_after_attempts=_parse_int("QUARANTINE_AFTER_ATTEMPTS", raw["QUARANTINE_AFTER_ATTEMPTS"], 1, 1000),
+            max_retries_per_cycle=_parse_int("MAX_RETRIES_PER_CYCLE", raw["MAX_RETRIES_PER_CYCLE"], 0, 1000),
             orphan_part_max_age_hours=_parse_int("ORPHAN_PART_MAX_AGE_HOURS", raw["ORPHAN_PART_MAX_AGE_HOURS"], 0, 8760),
             size_tolerance=_parse_ratio("SIZE_TOLERANCE", raw["SIZE_TOLERANCE"]),
             audio_transcode_size_tolerance=_parse_ratio(

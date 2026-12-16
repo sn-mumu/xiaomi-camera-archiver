@@ -138,6 +138,55 @@ def probe_streams(path):
     return [stream for stream in payload.get("streams") or [] if isinstance(stream, dict)]
 
 
+def probe_media(path):
+    """直接调 ffprobe 取流与容器信息（独立于 Merger 的解析）。"""
+    proc = subprocess.run(
+        [
+            FFPROBE,
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            path,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        return {}
+    try:
+        payload = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def source_audio_bitrate_and_duration(path):
+    """独立读取源片段音频码率与时长，供测试内手算转码缩减量（不调用 Merger 私有方法）。"""
+    payload = probe_media(path)
+    streams = [s for s in payload.get("streams") or [] if isinstance(s, dict)]
+    audio = [s for s in streams if s.get("codec_type") == "audio"][0]
+    bitrate = int(float(audio["bit_rate"]))
+    durations = []
+    fmt = payload.get("format")
+    candidates = [fmt.get("duration") if isinstance(fmt, dict) else None]
+    candidates.extend(stream.get("duration") for stream in streams)
+    for candidate in candidates:
+        try:
+            value = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            durations.append(value)
+    if not durations:
+        raise AssertionError("ffprobe 未返回有效时长: {0}".format(path))
+    return bitrate, max(durations)
+
+
 @unittest.skipUnless(FFMPEG and FFPROBE, "需要本机安装真实 ffmpeg/ffprobe")
 class RealConcatIntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -201,7 +250,18 @@ class AlawTranscodeIntegrationTest(unittest.TestCase):
         self.assertIn("pcm_alaw", outcome.audio_codecs)
         self.assertAlmostEqual(outcome.size_tolerance, 0.8)
         self.assertGreaterEqual(outcome.output_duration, outcome.source_duration * 0.95)
-        self.assertGreaterEqual(outcome.output_bytes, int(outcome.source_bytes * 0.8))
+        # 音频回退转码批次：测试内用 ffprobe 独立读取 audio bit_rate/duration 手算 expected
+        reduction = 0.0
+        for clip in clips:
+            bitrate, duration = source_audio_bitrate_and_duration(clip.path)
+            self.assertGreater(bitrate, 64000)
+            self.assertGreater(duration, 0.0)
+            reduction += max(0, bitrate - 64000) * duration / 8.0
+        expected_bytes = outcome.source_bytes - reduction
+        self.assertGreater(expected_bytes, 0.0)
+        # 确认元数据自洽，未退化到 source_bytes 回退路径
+        self.assertLess(reduction, outcome.source_bytes / 2.0)
+        self.assertGreaterEqual(outcome.output_bytes, int(expected_bytes * outcome.size_tolerance))
         self.assertFalse(os.path.exists(self.target + ".part.mp4"))
         self.assertFalse(os.path.exists(self.target + ".concat.txt"))
 

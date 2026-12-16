@@ -145,6 +145,25 @@ class GroupingTest(PlannerTestBase):
         self.assertTrue(any("hour_dir_mismatch" in message for message in warnings))
 
 
+class QuarantineDirTest(PlannerTestBase):
+    def test_quarantine_dir_is_skipped_by_scan(self):
+        mtime = datetime(2025, 9, 1, 12, 30)
+        # 隔离目录内的嵌套文件与直接文件都不得被当作小时目录/源片段扫描
+        nested = os.path.join(
+            self.root, "607ea4c67336", "_quarantine", "2025090112", "29M06S_1756700946.mp4"
+        )
+        direct = os.path.join(
+            self.root, "607ea4c67336", "_quarantine", "29M06S_1756700946.mp4"
+        )
+        write_file(nested, mtime=mtime)
+        write_file(direct, mtime=mtime)
+        outcome = planner.scan(self.root)
+        self.assertEqual(outcome.groups, {})
+        self.assertEqual(outcome.total_files, 0)
+        self.assertEqual(outcome.unparsable, {})
+        self.assertEqual(self.capture.warnings(), [])
+
+
 class MergeabilityTest(PlannerTestBase):
     def setUp(self):
         super().setUp()

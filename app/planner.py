@@ -79,6 +79,8 @@ class ScanOutcome:
     hint_mismatch: Dict[str, int] = field(default_factory=dict)
     hour_dir_mismatch: Dict[str, int] = field(default_factory=dict)
     missing_cameras: List[str] = field(default_factory=list)
+    # 本轮实际存在并完成扫描的机位（missing_cameras 与未在白名单内的机位不包含）
+    scanned_cameras: List[str] = field(default_factory=list)
 
     @property
     def total_files(self) -> int:
@@ -118,7 +120,7 @@ def _iter_files(camera_dir: str) -> Iterator[Tuple[str, os.DirEntry]]:
             if entry.is_file(follow_symlinks=False):
                 yield camera_dir, entry
             elif entry.is_dir(follow_symlinks=False):
-                if entry.name.startswith("."):
+                if entry.name.startswith(".") or entry.name == naming.QUARANTINE_DIR_NAME:
                     continue
                 try:
                     with os.scandir(entry.path) as sub_iterator:
@@ -184,6 +186,7 @@ def scan(cameras_root: str, camera_ids: Optional[Sequence[str]] = None) -> ScanO
         if not os.path.isdir(camera_dir):
             outcome.missing_cameras.append(camera_id)
             continue
+        outcome.scanned_cameras.append(camera_id)
         _scan_camera(camera_dir, camera_id, outcome)
     for camera_id in sorted(outcome.hour_dir_mismatch):
         LOGGER.warning(

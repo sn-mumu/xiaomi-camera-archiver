@@ -29,6 +29,9 @@ class DefaultsTest(unittest.TestCase):
         self.assertFalse(config.faststart)
         self.assertEqual(config.max_consecutive_failures, 5)
         self.assertEqual(config.failure_backoff_hours, 6)
+        self.assertEqual(config.batch_max_attempts, 6)
+        self.assertEqual(config.quarantine_after_attempts, 3)
+        self.assertEqual(config.max_retries_per_cycle, 2)
         self.assertEqual(config.orphan_part_max_age_hours, 6)
         self.assertAlmostEqual(config.size_tolerance, 0.9)
         self.assertAlmostEqual(config.audio_transcode_size_tolerance, 0.8)
@@ -97,6 +100,9 @@ class OverrideTest(unittest.TestCase):
                 "FASTSTART": "true",
                 "MAX_CONSECUTIVE_FAILURES": "3",
                 "FAILURE_BACKOFF_HOURS": "12",
+                "BATCH_MAX_ATTEMPTS": "8",
+                "QUARANTINE_AFTER_ATTEMPTS": "2",
+                "MAX_RETRIES_PER_CYCLE": "0",
                 "ORPHAN_PART_MAX_AGE_HOURS": "2",
                 "SIZE_TOLERANCE": "0.85",
                 "AUDIO_TRANSCODE_SIZE_TOLERANCE": "0.75",
@@ -106,6 +112,9 @@ class OverrideTest(unittest.TestCase):
         self.assertTrue(config.faststart)
         self.assertEqual(config.max_consecutive_failures, 3)
         self.assertEqual(config.failure_backoff_hours, 12)
+        self.assertEqual(config.batch_max_attempts, 8)
+        self.assertEqual(config.quarantine_after_attempts, 2)
+        self.assertEqual(config.max_retries_per_cycle, 0)
         self.assertEqual(config.orphan_part_max_age_hours, 2)
         self.assertAlmostEqual(config.size_tolerance, 0.85)
         self.assertAlmostEqual(config.audio_transcode_size_tolerance, 0.75)
@@ -130,6 +139,7 @@ class OverrideTest(unittest.TestCase):
                         "MAX_BATCHES_PER_CYCLE": 2,
                         "DRY_RUN": True,
                         "quiet_period_minutes": 30,
+                        "batch_max_attempts": 9,
                     },
                     handle,
                 )
@@ -139,6 +149,7 @@ class OverrideTest(unittest.TestCase):
             self.assertEqual(config.max_batches_per_cycle, 2)
             self.assertTrue(config.dry_run)
             self.assertEqual(config.quiet_period_minutes, 30)
+            self.assertEqual(config.batch_max_attempts, 9)
             self.assertEqual(config.config_file, path)
 
     def test_config_file_unknown_keys_warns_once(self):
@@ -166,6 +177,42 @@ class OverrideTest(unittest.TestCase):
                 Config.from_env({"CONFIG_FILE": path})
 
 
+class CrossValidationTest(unittest.TestCase):
+    def test_max_consecutive_failures_cannot_exceed_batch_max_attempts(self):
+        with self.assertRaises(ConfigError) as ctx:
+            Config.from_env({"MAX_CONSECUTIVE_FAILURES": "7", "BATCH_MAX_ATTEMPTS": "6"})
+        message = str(ctx.exception)
+        self.assertIn("MAX_CONSECUTIVE_FAILURES", message)
+        self.assertIn("BATCH_MAX_ATTEMPTS", message)
+
+    def test_quarantine_after_attempts_cannot_exceed_batch_max_attempts(self):
+        with self.assertRaises(ConfigError) as ctx:
+            Config.from_env({"QUARANTINE_AFTER_ATTEMPTS": "7", "BATCH_MAX_ATTEMPTS": "6"})
+        message = str(ctx.exception)
+        self.assertIn("QUARANTINE_AFTER_ATTEMPTS", message)
+        self.assertIn("BATCH_MAX_ATTEMPTS", message)
+
+    def test_equal_thresholds_are_allowed(self):
+        config = Config.from_env(
+            {
+                "MAX_CONSECUTIVE_FAILURES": "6",
+                "BATCH_MAX_ATTEMPTS": "6",
+                "QUARANTINE_AFTER_ATTEMPTS": "6",
+            }
+        )
+        self.assertEqual(config.max_consecutive_failures, 6)
+        self.assertEqual(config.batch_max_attempts, 6)
+        self.assertEqual(config.quarantine_after_attempts, 6)
+
+    def test_direct_constructor_enforces_cross_validation(self):
+        with self.assertRaises(ConfigError) as ctx:
+            Config(max_consecutive_failures=7, batch_max_attempts=6)
+        self.assertIn("MAX_CONSECUTIVE_FAILURES", str(ctx.exception))
+        with self.assertRaises(ConfigError) as ctx:
+            Config(quarantine_after_attempts=7, batch_max_attempts=6)
+        self.assertIn("QUARANTINE_AFTER_ATTEMPTS", str(ctx.exception))
+
+
 class InvalidValueTest(unittest.TestCase):
     CASES = (
         ({"SCAN_INTERVAL_SECONDS": "0"}, "SCAN_INTERVAL_SECONDS"),
@@ -183,6 +230,10 @@ class InvalidValueTest(unittest.TestCase):
         ({"FASTSTART": "maybe"}, "FASTSTART"),
         ({"MAX_CONSECUTIVE_FAILURES": "0"}, "MAX_CONSECUTIVE_FAILURES"),
         ({"FAILURE_BACKOFF_HOURS": "-1"}, "FAILURE_BACKOFF_HOURS"),
+        ({"BATCH_MAX_ATTEMPTS": "0"}, "BATCH_MAX_ATTEMPTS"),
+        ({"BATCH_MAX_ATTEMPTS": "abc"}, "BATCH_MAX_ATTEMPTS"),
+        ({"QUARANTINE_AFTER_ATTEMPTS": "0"}, "QUARANTINE_AFTER_ATTEMPTS"),
+        ({"MAX_RETRIES_PER_CYCLE": "-1"}, "MAX_RETRIES_PER_CYCLE"),
         ({"ORPHAN_PART_MAX_AGE_HOURS": "-1"}, "ORPHAN_PART_MAX_AGE_HOURS"),
         ({"SIZE_TOLERANCE": "0"}, "SIZE_TOLERANCE"),
         ({"SIZE_TOLERANCE": "-0.1"}, "SIZE_TOLERANCE"),

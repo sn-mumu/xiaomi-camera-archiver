@@ -13,6 +13,7 @@ from datetime import datetime
 from unittest import mock
 
 from app.merger import (
+    AUDIO_FALLBACK_TARGET_BPS,
     Merger,
     audio_fallback_args,
     build_concat_line,
@@ -20,6 +21,7 @@ from app.merger import (
     escape_concat_path,
     incompatible_audio_codecs,
     is_mp4_safe_audio,
+    parse_bitrate_bps,
 )
 from app.naming import Clip
 
@@ -41,7 +43,9 @@ class FakeRunner:
         fail_probe=(),
         part_size=1024,
         audio_codec=None,
+        audio_bitrate=None,
         aac_coder_supported=True,
+        ffmpeg_stderr="ffmpeg boom",
     ):
         self.ffmpeg_rc = ffmpeg_rc
         self.output_duration = output_duration
@@ -51,7 +55,9 @@ class FakeRunner:
         self.fail_probe = set(fail_probe)
         self.part_size = int(part_size)
         self.audio_codec = audio_codec
+        self.audio_bitrate = audio_bitrate
         self.aac_coder_supported = bool(aac_coder_supported)
+        self.ffmpeg_stderr = ffmpeg_stderr
         self.calls = []
 
     def run(self, cmd):
@@ -76,13 +82,14 @@ class FakeRunner:
                 "format": {"duration": str(duration)},
             }
             if self.audio_codec:
-                payload["streams"].append(
-                    {
-                        "codec_type": "audio",
-                        "codec_name": self.audio_codec,
-                        "duration": str(duration),
-                    }
-                )
+                audio_stream = {
+                    "codec_type": "audio",
+                    "codec_name": self.audio_codec,
+                    "duration": str(duration),
+                }
+                if self.audio_bitrate is not None:
+                    audio_stream["bit_rate"] = str(self.audio_bitrate)
+                payload["streams"].append(audio_stream)
             return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         if binary.startswith("ffmpeg"):
             if "-h" in command:
@@ -97,7 +104,7 @@ class FakeRunner:
                 target = command[-1]
                 with open(target, "wb") as handle:
                     handle.write(b"m" * self.part_size)
-            return subprocess.CompletedProcess(command, self.ffmpeg_rc, "", "ffmpeg boom")
+            return subprocess.CompletedProcess(command, self.ffmpeg_rc, "", self.ffmpeg_stderr)
         raise AssertionError("unexpected binary: {0}".format(binary))
 
     def ffmpeg_calls(self):
@@ -416,7 +423,7 @@ class AudioFallbackTranscodeTest(MergeTestBase):
 
 
 class AudioFallbackSizeToleranceTest(MergeTestBase):
-    """体积下限分级：非转码 90%、音频转码批次 80%。"""
+    """体积下限分级：非转码 90%；音频转码批次按音频码率差校正预期大小后 ×80%。"""
 
     def _two_clips(self):
         clip1 = make_clip(self.root, "29M06S_1756700946.mp4", size=1000)
@@ -451,6 +458,74 @@ class AudioFallbackSizeToleranceTest(MergeTestBase):
         self.assertFalse(os.path.exists(self.part()))
         self.assertFalse(os.path.exists(self.target))
 
+    def test_low_video_bitrate_pcm_alaw_ratio_072_to_078_passes(self):
+        # 每片段 60s：视频 128kbps + pcm_alaw 128kbps => 1,920,000B/片段
+        # 2 片段源合计 3,840,000B；回退 AAC 64k 缩减 2*(128000-64000)*60/8 = 960,000B
+        # expected=2,880,000B，下限 int(2,880,000*0.8)=2,304,000B（源大小的 60%）
+        # 输出/源 0.72~0.78（旧阈值 source*0.8=3,072,000 会误拒）均应通过
+        clip1 = make_clip(self.root, "29M06S_1756700946.mp4", size=1920000)
+        clip2 = make_clip(
+            self.root, "30M06S_1756701006.mp4", size=1920000, start=datetime(2025, 9, 1, 12, 30, 6)
+        )
+        source_bytes = 3840000
+        for index, ratio in enumerate((0.72, 0.75, 0.78)):
+            with self.subTest(ratio=ratio):
+                target = self.target.replace(".mp4", "_{0}.mp4".format(index))
+                runner = FakeRunner(
+                    audio_codec="pcm_alaw",
+                    audio_bitrate=128000,
+                    part_size=int(source_bytes * ratio),
+                )
+                outcome = self.merger(runner).merge([clip1, clip2], target)
+                self.assertTrue(outcome.ok, outcome.reason)
+
+    def test_bitrate_aware_expected_rejects_truncated_output(self):
+        clip1 = make_clip(self.root, "29M06S_1756700946.mp4", size=1920000)
+        clip2 = make_clip(
+            self.root, "30M06S_1756701006.mp4", size=1920000, start=datetime(2025, 9, 1, 12, 30, 6)
+        )
+        # expected=2,880,000B，下限 2,304,000B；2,200,000B 明显截断
+        runner = FakeRunner(
+            audio_codec="pcm_alaw", audio_bitrate=128000, part_size=2200000
+        )
+        outcome = self.merger(runner).merge([clip1, clip2], self.target)
+        self.assertFalse(outcome.ok)
+        self.assertIn("size_short", outcome.reason)
+        self.assertIn("2304000", outcome.reason)
+        self.assertFalse(os.path.exists(self.part()))
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_missing_audio_bitrate_falls_back_to_source_ratio(self):
+        clip1, clip2 = self._two_clips()  # 无 bit_rate 信息 -> 旧逻辑 2000B*0.8=1600B
+        runner = FakeRunner(audio_codec="pcm_alaw", part_size=1500)
+        outcome = self.merger(runner).merge([clip1, clip2], self.target)
+        self.assertFalse(outcome.ok)
+        self.assertIn("size_short", outcome.reason)
+        self.assertIn("1600", outcome.reason)
+
+    def test_inflated_audio_bitrate_falls_back_to_source_threshold(self):
+        clip1 = make_clip(self.root, "29M06S_1756700946.mp4", size=1920000)
+        clip2 = make_clip(
+            self.root, "30M06S_1756701006.mp4", size=1920000, start=datetime(2025, 9, 1, 12, 30, 6)
+        )
+        # bit_rate 虚高（999Mbps）与 60s/片段、1.92MB clip 不自洽（估算音频字节 > clip.size），
+        # 必须回退 source_bytes 阈值语义（3,840,000 * 0.8 = 3,072,000），不能把 expected 降到 1.0
+        # 进而让 minimum_size=0 关闭截断检查。
+        runner = FakeRunner(
+            audio_codec="pcm_alaw", audio_bitrate=999000000, part_size=2500000
+        )
+        merger_under_test = self.merger(runner)
+        self.assertEqual(
+            merger_under_test._expected_transcoded_bytes([clip1, clip2], 3840000),
+            3840000.0,
+        )
+        outcome = merger_under_test.merge([clip1, clip2], self.target)
+        self.assertFalse(outcome.ok)
+        self.assertIn("size_short", outcome.reason)
+        self.assertIn("3072000", outcome.reason)
+        self.assertFalse(os.path.exists(self.part()))
+        self.assertFalse(os.path.exists(self.target))
+
 
 class AudioCompatFunctionTest(unittest.TestCase):
     """兼容判定集中在纯函数：固定安全集合，pcm_* 一律不兼容。"""
@@ -473,6 +548,41 @@ class AudioCompatFunctionTest(unittest.TestCase):
             audio_fallback_args(True), ["-c:a", "aac", "-b:a", "64k", "-aac_coder", "fast"]
         )
         self.assertEqual(audio_fallback_args(False), ["-c:a", "aac", "-b:a", "64k"])
+
+    def test_audio_fallback_target_bitrate_parsed_from_args_constant(self):
+        self.assertEqual(parse_bitrate_bps("64k"), 64000)
+        self.assertEqual(parse_bitrate_bps("128000"), 128000)
+        self.assertEqual(parse_bitrate_bps("1.5m"), 1500000)
+        self.assertIsNone(parse_bitrate_bps(""))
+        self.assertIsNone(parse_bitrate_bps("abc"))
+        self.assertEqual(AUDIO_FALLBACK_TARGET_BPS, parse_bitrate_bps("64k"))
+        self.assertEqual(audio_fallback_args(True)[3], "64k")
+
+    def test_parse_bitrate_rejects_non_finite_and_overflow(self):
+        for raw in ("nan", "NaN", "inf", "-inf", "1e309", "1e308m", "64k" + "9" * 400):
+            with self.subTest(raw=raw):
+                self.assertIsNone(parse_bitrate_bps(raw))
+
+
+class FfmpegStderrTailTest(MergeTestBase):
+    def test_ffmpeg_rc_reason_keeps_stderr_tail_compacted(self):
+        clip1 = make_clip(self.root, "29M06S_1756700946.mp4")
+        clip2 = make_clip(
+            self.root, "30M06S_1756701006.mp4", start=datetime(2025, 9, 1, 12, 30, 6)
+        )
+        stderr = (
+            "x" * 300
+            + "\n[concat] noisy line\n"
+            + "Error while decoding stream #0:1: Invalid data found\nwhen processing input\n"
+        )
+        runner = FakeRunner(ffmpeg_rc=1, ffmpeg_stderr=stderr)
+        outcome = self.merger(runner).merge([clip1, clip2], self.target)
+        self.assertFalse(outcome.ok)
+        self.assertTrue(outcome.reason.startswith("ffmpeg_rc:1:"))
+        excerpt = outcome.reason.split(":", 2)[2]
+        self.assertNotIn("\n", excerpt)
+        self.assertLessEqual(len(excerpt), 200)
+        self.assertIn("Invalid data found when processing input", excerpt)
 
 
 class FaststartTest(MergeTestBase):

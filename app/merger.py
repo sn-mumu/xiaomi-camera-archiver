@@ -19,6 +19,7 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -46,6 +47,38 @@ FFMPEG_TIMEOUT_SECONDS = 3600
 MP4_SAFE_AUDIO_CODECS = frozenset({"aac", "mp3", "mp2", "ac3", "eac3", "opus", "alac", "flac"})
 # 音频回退转码参数：AAC 64k + fast 编码器选项（ffmpeg 5.1+ 原生 aac 支持 -aac_coder fast）
 AUDIO_FALLBACK_BITRATE = "64k"
+
+
+def parse_bitrate_bps(value: str) -> Optional[int]:
+    """解析 ffmpeg 风格码率文本（如 ``64k``/``64000``）为 bits/s；非法返回 None。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    multiplier = 1
+    if text.endswith("k"):
+        multiplier = 1000
+        text = text[:-1]
+    elif text.endswith("m"):
+        multiplier = 1000000
+        text = text[:-1]
+    try:
+        amount = float(text)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(amount):
+        return None
+    scaled = amount * multiplier
+    if not math.isfinite(scaled):
+        return None
+    try:
+        bps = int(scaled)
+    except (ValueError, OverflowError):
+        return None
+    return bps if bps > 0 else None
+
+
+# 回退目标码率（bits/s）由实际回退参数常量解析，避免与 -b:a 硬编码失配
+AUDIO_FALLBACK_TARGET_BPS = parse_bitrate_bps(AUDIO_FALLBACK_BITRATE) or 0
 
 
 def is_mp4_safe_audio(codec: str) -> bool:
@@ -93,11 +126,20 @@ def write_concat_list(list_path: str, paths: Sequence[str]) -> None:
             handle.write(build_concat_line(os.path.abspath(path)) + "\n")
 
 
+def stderr_tail(text: Optional[str], limit: int = 200) -> str:
+    """压缩空白并保留尾部，避免多行 ffmpeg 错误的关键信息被头部截断。"""
+    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[-limit:]
+
+
 @dataclass
 class ProbeResult:
     has_video: bool
     duration: float
     audio_codecs: Tuple[str, ...] = ()
+    audio_bitrate: Optional[int] = None
 
 
 @dataclass
@@ -225,6 +267,20 @@ class Merger:
             and stream.get("codec_type") == "audio"
             and str(stream.get("codec_name") or "").strip()
         )
+        audio_bitrate: Optional[int] = None
+        for stream in streams:
+            if not isinstance(stream, dict) or stream.get("codec_type") != "audio":
+                continue
+            raw_bitrate = stream.get("bit_rate")
+            if raw_bitrate is None:
+                continue
+            try:
+                candidate_bitrate = int(float(str(raw_bitrate).strip()))
+            except (TypeError, ValueError):
+                continue
+            if candidate_bitrate > 0:
+                audio_bitrate = candidate_bitrate
+                break
         duration = 0.0
         candidates = []
         fmt = payload.get("format")
@@ -240,7 +296,12 @@ class Merger:
                 continue
             if value > 0 and value > duration:
                 duration = value
-        return ProbeResult(has_video=has_video, duration=duration, audio_codecs=audio_codecs)
+        return ProbeResult(
+            has_video=has_video,
+            duration=duration,
+            audio_codecs=audio_codecs,
+            audio_bitrate=audio_bitrate,
+        )
 
     def _incompatible_audio_codecs(self, clips: Sequence[Clip]) -> Tuple[str, ...]:
         """返回源片段中无法直接 copy 进 MP4 的音频编码（去重、排序）。
@@ -290,6 +351,55 @@ class Merger:
                 return None, clip.path
             total += result.duration
         return total, None
+
+    def _expected_transcoded_bytes(self, clips: Sequence[Clip], source_bytes: int) -> float:
+        """音频回退转码后的预期体积基线。
+
+        按每个源片段的音频码率与当前回退目标码率（AUDIO_FALLBACK_TARGET_BPS）之差
+        估算缩减量：reduction = sum(max(0, src_audio_bps - target_bps) * duration / 8)。
+        任一 clip 缺少/非法音频码率或时长、或元数据不自洽（按码率×时长估算的音频
+        原始字节超过片段总大小）时，回退为原始 source_bytes（保持旧阈值语义）；
+        若估算缩减量 >= source_bytes（同样说明元数据异常），也回退 source_bytes，
+        绝不返回极小值导致 minimum_size 归零而关闭截断检查。
+        """
+        target_bps = AUDIO_FALLBACK_TARGET_BPS
+        fallback = float(source_bytes)
+        if target_bps <= 0 or source_bytes <= 0:
+            return fallback
+        reduction = 0.0
+        for clip in clips:
+            result = self.probe(clip.path)
+            if result is None:
+                return fallback
+            audio_bitrate = result.audio_bitrate
+            duration = result.duration
+            if audio_bitrate is None:
+                return fallback
+            try:
+                bitrate_value = float(audio_bitrate)
+                duration_value = float(duration)
+            except (TypeError, ValueError):
+                return fallback
+            if (
+                not math.isfinite(bitrate_value)
+                or bitrate_value <= 0
+                or not math.isfinite(duration_value)
+                or duration_value <= 0
+            ):
+                return fallback
+            estimated_audio_bytes = bitrate_value * duration_value / 8.0
+            if (
+                not math.isfinite(estimated_audio_bytes)
+                or estimated_audio_bytes > float(clip.size)
+            ):
+                return fallback
+            reduction += max(0.0, bitrate_value - target_bps) * duration_value / 8.0
+        if not math.isfinite(reduction) or reduction >= fallback:
+            return fallback
+        expected = fallback - reduction
+        if not math.isfinite(expected) or expected <= 0:
+            return fallback
+        return expected
 
     # -------------------------------------------------------------------- merge
     def merge(self, clips: Sequence[Clip], target_path: str) -> MergeOutcome:
@@ -436,9 +546,7 @@ class Merger:
             proc = self._runner.run(cmd)
             if proc.returncode != 0:
                 self._remove_file(part)
-                base.reason = "ffmpeg_rc:{0}:{1}".format(
-                    proc.returncode, (proc.stderr or "").strip()[:200]
-                )
+                base.reason = "ffmpeg_rc:{0}:{1}".format(proc.returncode, stderr_tail(proc.stderr))
                 return base
             probe = self.probe(part)
             if probe is None:
@@ -464,7 +572,12 @@ class Merger:
                 self._remove_file(part)
                 base.reason = "output_stat_failed:{0}".format(exc)
                 return base
-            minimum_size = int(source_bytes * size_tolerance)
+            expected_bytes = (
+                self._expected_transcoded_bytes(clips, source_bytes)
+                if audio_transcoded
+                else float(source_bytes)
+            )
+            minimum_size = int(expected_bytes * size_tolerance)
             if source_bytes > 0 and output_size < minimum_size:
                 self._remove_file(part)
                 base.reason = "size_short:{0}<{1}".format(output_size, minimum_size)

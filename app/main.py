@@ -11,8 +11,18 @@
   两轮稳定性默认开启，针对生产常驻场景）；
 * 清理保护：本批源/目标、本轮已产出归档、本轮开始后修改过的文件一律不删；
   ``CAMERA_DATE_FILTER`` 非空时强制关闭清理（防止小范围冒烟误删其他日期/机位）；
-* 单批连续失败达 ``MAX_CONSECUTIVE_FAILURES`` 后进入 ``FAILURE_BACKOFF_HOURS`` 退避，
-  到期自动重试；
+* 失败策略：同一 (机位, 小时) 每失败一次 ``count`` 加 1；达到 ``MAX_CONSECUTIVE_FAILURES``
+  后按 ``FAILURE_BACKOFF_HOURS * 2^(count - MAX_CONSECUTIVE_FAILURES)`` 指数退避
+  （封顶 48 小时）并写入 ``next_retry_at``，到期自动重试（每轮最多重试
+  ``MAX_RETRIES_PER_CYCLE`` 个到期组）；达到 ``BATCH_MAX_ATTEMPTS`` 后标记终态
+  ``quarantined``，不再自动重试；成功一次即清除失败记录；
+* 损坏源隔离：失败原因为 ``source_probe_failed:<文件名>`` 且达
+  ``QUARANTINE_AFTER_ATTEMPTS`` 时，把坏片段移入
+  ``<机位>/_quarantine/<YYYYMMDDHH>/``（目标重名时在扩展名前加时间戳/序号，
+  不覆盖已有隔离文件；扫描跳过 ``_quarantine``），清除该组失败记录并回收已空的
+  源小时目录；隔离失败回退常规失败处理；
+* 每批处理完与轮次中断（finally）都会保存 state.json；启动时不再额外做一次
+  全盘扫描，``startup_archive_candidates`` 由首轮扫描记录一次；
 * 注册 SIGTERM/SIGINT：置停止标志、清理当前 .part、退出（docker stop 不残留）。
 
 兼容两种运行布局：
@@ -48,6 +58,8 @@ LOG_FILE_NAME = "archiver.log"
 LOG_MAX_BYTES = 10 * 1024 * 1024
 LOG_BACKUP_COUNT = 5
 DRY_RUN_SAMPLE_SIZE = 10
+# 连续失败指数退避封顶（小时）
+MAX_FAILURE_BACKOFF_HOURS = 48
 
 
 def bool_text(value: bool) -> str:
@@ -109,6 +121,7 @@ class Runtime:
             use_file_lock=not config.dry_run,
         )
         self.stop_requested = False
+        self.startup_candidates_logged = False
 
 
 # ------------------------------------------------------------------ startup
@@ -216,6 +229,80 @@ def _cleanup_empty_hour_dirs(config: Config, log: logging.Logger, batch: planner
                 log.info("hour_dir_removed path=%s", path)
         except OSError as exc:
             log.debug("hour_dir_remove_failed path=%s error=%r", path, exc)
+
+
+def _quarantine_bad_source(
+    config: Config,
+    batch: planner.ClipGroup,
+    filename: str,
+    log: Optional[logging.Logger] = None,
+) -> str:
+    """把损坏源片段移动到 ``<camera>/_quarantine/<hour>/<filename>``，返回新路径。
+
+    只接受 basename（拒绝路径分隔符/``..``/冒号等），防止 reason 内容造成路径穿越；
+    目标已存在时不覆盖，在扩展名前加时间戳/序号生成唯一文件名并记录日志；
+    同组多个同名 basename 时记录 warning 并优先选择 ``hour_key == batch.hour`` 的片段。
+    """
+    logger = log or logging.getLogger(LOGGER_NAME)
+    name = str(filename or "").strip()
+    unsafe = (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ":" in name
+        or os.path.basename(name) != name
+        or bool(os.path.splitdrive(name)[0])
+    )
+    if unsafe:
+        raise ValueError("unsafe_filename:{0!r}".format(filename))
+    matches = [clip for clip in batch.clips if os.path.basename(clip.path) == name]
+    if not matches:
+        raise FileNotFoundError("quarantined_clip_not_found:{0}".format(name))
+    source_clip = matches[0]
+    if len(matches) > 1:
+        preferred = [clip for clip in matches if clip.hour_key == batch.hour]
+        if preferred:
+            source_clip = preferred[0]
+        logger.warning(
+            "source_quarantine_ambiguous camera=%s hour=%s file=%s matches=%d chosen=%s",
+            batch.camera_id,
+            batch.hour,
+            name,
+            len(matches),
+            source_clip.path,
+        )
+    source_path = source_clip.path
+    camera_dir = os.path.join(config.cameras_root, batch.camera_id)
+    dest_dir = os.path.join(camera_dir, naming.QUARANTINE_DIR_NAME, batch.hour)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_path = os.path.join(dest_dir, name)
+    if os.path.exists(dest_path):
+        stem, extension = os.path.splitext(name)
+        stamp = naming.now_local().strftime("%Y%m%d%H%M%S")
+        for sequence in range(1, 10000):
+            suffix = (
+                "_{0}".format(stamp)
+                if sequence == 1
+                else "_{0}_{1}".format(stamp, sequence)
+            )
+            candidate = os.path.join(
+                dest_dir, "{0}{1}{2}".format(stem, suffix, extension)
+            )
+            if not os.path.exists(candidate):
+                dest_path = candidate
+                break
+        else:
+            raise OSError("quarantine_name_exhausted:{0}".format(name))
+        logger.warning(
+            "source_quarantine_renamed camera=%s hour=%s file=%s path=%s",
+            batch.camera_id,
+            batch.hour,
+            name,
+            dest_path,
+        )
+    os.replace(source_path, dest_path)
+    return dest_path
 
 
 def _execute_batch(
@@ -533,6 +620,9 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
         sum(outcome.hour_dir_mismatch.values()),
         len(outcome.missing_cameras),
     )
+    if not getattr(runtime, "startup_candidates_logged", False):
+        runtime.startup_candidates_logged = True
+        log.info("startup_archive_candidates candidates=%d", len(outcome.groups))
     if outcome.missing_cameras:
         log.warning(
             "missing_cameras cameras=%s count=%d",
@@ -581,6 +671,30 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
     failures = state.get("failures")
     if not isinstance(failures, dict):
         failures = {}
+    state["failures"] = failures
+    # 清理本轮实际扫描过且小时组已消失的失败记录，避免状态无限膨胀；
+    # missing_cameras 与未扫描（如 CAMERA_IDS 子集之外）的机位保留其 failures。
+    scanned_keys = {
+        "{0}|{1}".format(camera_id, hour) for camera_id, hour in outcome.groups
+    }
+    scanned_cameras = set(getattr(outcome, "scanned_cameras", ()) or ())
+    scanned_cameras.update(camera_id for camera_id, _hour in outcome.groups)
+    scanned_cameras.update(outcome.file_counts)
+    stale_keys: List[str] = []
+    for key in failures:
+        text_key = str(key)
+        if "|" not in text_key:
+            continue
+        camera_id = text_key.rsplit("|", 1)[0]
+        if camera_id not in scanned_cameras:
+            continue
+        if key not in scanned_keys:
+            stale_keys.append(key)
+    for key in stale_keys:
+        failures.pop(key, None)
+    if stale_keys:
+        log.info("failures_pruned count=%d", len(stale_keys))
+
     merged = 0
     failed = 0
     deleted = 0
@@ -591,96 +705,171 @@ def _run_locked_round(config: Config, runtime: Runtime) -> Dict[str, Any]:
     produced_archives: Set[str] = set()
     protect_mtime_since = round_started_epoch
 
-    # 连续失败退避：未到 next_retry_at 的组本轮跳过（不调用 ffmpeg）
-    candidates: List[planner.ClipGroup] = []
-    for batch in mergeable:
-        entry = failures.get(_batch_state_key(batch))
-        if isinstance(entry, dict):
-            retry_at = float(entry.get("next_retry_at", 0) or 0)
-            if retry_at > round_started_epoch:
-                backoff_skipped += 1
-                log.warning(
-                    "batch_backoff camera=%s hour=%s failures=%d next_retry_at=%s",
-                    batch.camera_id,
-                    batch.hour,
-                    int(entry.get("count", 0) or 0),
-                    _format_epoch(retry_at),
-                )
-                continue
-        candidates.append(batch)
-    selected = candidates[: config.max_batches_per_cycle]
-    stats["batches_backoff"] = int(stats.get("batches_backoff", 0)) + backoff_skipped
+    def _save_progress() -> None:
+        state["failures"] = failures
+        state["last_run_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+        runtime.state.save()
 
-    for index, batch in enumerate(selected):
-        if aborted or runtime.stop_requested:
-            break
-        result = _execute_batch(
-            config, runtime, batch, produced_archives, protect_mtime_since, now
-        )
-        status = result["status"]
-        key = _batch_state_key(batch)
-        deleted += int(result["deleted"])
-        bytes_archived += int(result["bytes_archived"])
-        bytes_freed += int(result["bytes_freed"])
-        if status == "merged":
-            merged += 1
-            failures.pop(key, None)
-        elif status == "failed":
-            failed += 1
-            entry = failures.get(key)
-            if not isinstance(entry, dict):
-                entry = {"count": 0}
-            entry["count"] = int(entry.get("count", 0) or 0) + 1
-            entry["last_reason"] = str(result.get("reason", "unknown"))
-            entry["updated_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
-            if entry["count"] >= config.max_consecutive_failures:
-                entry["next_retry_at"] = round_started_epoch + config.failure_backoff_hours * 3600
-                log.error(
-                    "batch_stuck camera=%s hour=%s failures=%d reason=%s next_retry_at=%s",
-                    batch.camera_id,
-                    batch.hour,
-                    entry["count"],
-                    entry["last_reason"],
-                    _format_epoch(entry["next_retry_at"]),
-                )
-            failures[key] = entry
-        elif status == "space_insufficient":
-            aborted = True
-            log.warning(
-                "batch_abort reason=space_insufficient remaining=%d",
-                max(0, len(selected) - index - 1),
+    finalized = False
+    try:
+        # 连续失败退避/终态隔离：quarantined 组不进入候选；未到 next_retry_at 的组本轮跳过
+        eligible: List[Tuple[planner.ClipGroup, bool]] = []
+        nearest_retry_at: Optional[float] = None
+        for batch in mergeable:
+            entry = failures.get(_batch_state_key(batch))
+            if isinstance(entry, dict):
+                if entry.get("quarantined"):
+                    continue
+                retry_at = float(entry.get("next_retry_at", 0) or 0)
+                if retry_at > round_started_epoch:
+                    backoff_skipped += 1
+                    if nearest_retry_at is None or retry_at < nearest_retry_at:
+                        nearest_retry_at = retry_at
+                    continue
+                eligible.append((batch, True))
+            else:
+                eligible.append((batch, False))
+        if backoff_skipped:
+            log.info(
+                "batch_backoff count=%d next_retry_at=%s",
+                backoff_skipped,
+                _format_epoch(nearest_retry_at),
             )
+        selected: List[planner.ClipGroup] = []
+        retry_selected = 0
+        for batch, is_retry in eligible:
+            if len(selected) >= config.max_batches_per_cycle:
+                break
+            if is_retry:
+                if retry_selected >= config.max_retries_per_cycle:
+                    continue
+                retry_selected += 1
+            selected.append(batch)
+        stats["batches_backoff"] = int(stats.get("batches_backoff", 0)) + backoff_skipped
 
-    state["failures"] = failures
-    state["last_run_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
-    stats["cycles"] = int(stats.get("cycles", 0)) + 1
-    stats["batches_merged"] = int(stats.get("batches_merged", 0)) + merged
-    stats["batches_failed"] = int(stats.get("batches_failed", 0)) + failed
-    stats["sources_deleted"] = int(stats.get("sources_deleted", 0)) + deleted
-    stats["bytes_archived"] = int(stats.get("bytes_archived", 0)) + bytes_archived
-    stats["bytes_freed"] = int(stats.get("bytes_freed", 0)) + bytes_freed
-    stats["last_status"] = "space_insufficient" if aborted else "ok"
-    runtime.state.save()
-    log.info(
-        "cycle_done merged=%d failed=%d deleted=%d bytes_archived=%d bytes_freed=%d backoff=%d aborted=%s stopped=%s",
-        merged,
-        failed,
-        deleted,
-        bytes_archived,
-        bytes_freed,
-        backoff_skipped,
-        bool_text(aborted),
-        bool_text(runtime.stop_requested),
-    )
-    return {
-        "status": "ok",
-        "merged": merged,
-        "failed": failed,
-        "deleted": deleted,
-        "aborted": aborted,
-        "backoff": backoff_skipped,
-        "stopped": runtime.stop_requested,
-    }
+        for index, batch in enumerate(selected):
+            if aborted or runtime.stop_requested:
+                break
+            result = _execute_batch(
+                config, runtime, batch, produced_archives, protect_mtime_since, now
+            )
+            status = result["status"]
+            key = _batch_state_key(batch)
+            deleted_delta = int(result["deleted"])
+            archived_delta = int(result["bytes_archived"])
+            freed_delta = int(result["bytes_freed"])
+            deleted += deleted_delta
+            bytes_archived += archived_delta
+            bytes_freed += freed_delta
+            stats["sources_deleted"] = int(stats.get("sources_deleted", 0)) + deleted_delta
+            stats["bytes_archived"] = int(stats.get("bytes_archived", 0)) + archived_delta
+            stats["bytes_freed"] = int(stats.get("bytes_freed", 0)) + freed_delta
+            if status == "merged":
+                merged += 1
+                stats["batches_merged"] = int(stats.get("batches_merged", 0)) + 1
+                failures.pop(key, None)
+            elif status == "failed":
+                failed += 1
+                stats["batches_failed"] = int(stats.get("batches_failed", 0)) + 1
+                reason = str(result.get("reason", "unknown"))
+                entry = failures.get(key)
+                if not isinstance(entry, dict):
+                    entry = {"count": 0}
+                entry["count"] = int(entry.get("count", 0) or 0) + 1
+                entry["last_reason"] = reason
+                entry["updated_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+                failures[key] = entry
+                quarantined_source = False
+                if (
+                    reason.startswith("source_probe_failed:")
+                    and entry["count"] >= config.quarantine_after_attempts
+                ):
+                    bad_name = reason.split(":", 1)[1]
+                    try:
+                        quarantined_path = _quarantine_bad_source(
+                            config, batch, bad_name, log=log
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 隔离失败回退常规失败处理
+                        log.warning(
+                            "source_quarantine_failed camera=%s hour=%s file=%s error=%r",
+                            batch.camera_id,
+                            batch.hour,
+                            bad_name,
+                            exc,
+                        )
+                    else:
+                        failures.pop(key, None)
+                        quarantined_source = True
+                        log.warning(
+                            "source_quarantined camera=%s hour=%s file=%s path=%s",
+                            batch.camera_id,
+                            batch.hour,
+                            bad_name,
+                            quarantined_path,
+                        )
+                        # 隔离移走坏源后回收已空的源小时目录（失败回退分支不受影响）
+                        _cleanup_empty_hour_dirs(config, log, batch)
+                if not quarantined_source:
+                    if entry["count"] >= config.max_consecutive_failures:
+                        exponent = max(0, entry["count"] - config.max_consecutive_failures)
+                        backoff_hours = min(
+                            float(MAX_FAILURE_BACKOFF_HOURS),
+                            float(config.failure_backoff_hours) * (2 ** min(exponent, 16)),
+                        )
+                        entry["next_retry_at"] = round_started_epoch + backoff_hours * 3600
+                        log.error(
+                            "batch_stuck camera=%s hour=%s failures=%d reason=%s next_retry_at=%s",
+                            batch.camera_id,
+                            batch.hour,
+                            entry["count"],
+                            entry["last_reason"],
+                            _format_epoch(entry["next_retry_at"]),
+                        )
+                    if entry["count"] >= config.batch_max_attempts:
+                        entry["quarantined"] = True
+                        log.error(
+                            "batch_quarantined camera=%s hour=%s key=%s failures=%d last_reason=%s",
+                            batch.camera_id,
+                            batch.hour,
+                            key,
+                            entry["count"],
+                            reason,
+                        )
+            elif status == "space_insufficient":
+                aborted = True
+                log.warning(
+                    "batch_abort reason=space_insufficient remaining=%d",
+                    max(0, len(selected) - index - 1),
+                )
+            _save_progress()
+
+        stats["cycles"] = int(stats.get("cycles", 0)) + 1
+        stats["last_status"] = "space_insufficient" if aborted else "ok"
+        _save_progress()
+        finalized = True
+        log.info(
+            "cycle_done merged=%d failed=%d deleted=%d bytes_archived=%d bytes_freed=%d backoff=%d aborted=%s stopped=%s",
+            merged,
+            failed,
+            deleted,
+            bytes_archived,
+            bytes_freed,
+            backoff_skipped,
+            bool_text(aborted),
+            bool_text(runtime.stop_requested),
+        )
+        return {
+            "status": "ok",
+            "merged": merged,
+            "failed": failed,
+            "deleted": deleted,
+            "aborted": aborted,
+            "backoff": backoff_skipped,
+            "stopped": runtime.stop_requested,
+        }
+    finally:
+        if not finalized:
+            _save_progress()
 
 
 def _log_startup(config: Config, log: logging.Logger) -> None:
@@ -749,13 +938,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     _install_signal_handlers(runtime)
     _log_startup(config, log)
     log.info("startup_cameras cameras=%s count=%d", ",".join(cameras), len(cameras))
-    try:
-        candidates = len(
-            planner.scan(config.cameras_root, config.camera_ids or cameras).groups
-        )
-    except (OSError, FileNotFoundError):
-        candidates = 0
-    log.info("startup_archive_candidates candidates=%d", candidates)
     if not config.dry_run:
         removed = merger.cleanup_orphan_temps(
             config.cameras_root, config.orphan_part_max_age_hours, now_epoch=time.time(), log=log

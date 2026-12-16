@@ -28,6 +28,8 @@ ARCHIVE_NAME_PATTERN = re.compile(r"^(\d{8})_(\d{2})(?:_p(\d+))?\.mp4$")
 
 # 本工具自身产物后缀，扫描时必须忽略
 SKIP_SUFFIXES = (".part.mp4", ".concat.txt")
+# 损坏源片段隔离目录（<机位>/_quarantine/<YYYYMMDDHH>/<filename>），扫描时必须跳过
+QUARANTINE_DIR_NAME = "_quarantine"
 
 MAX_ARCHIVE_PART = 999
 

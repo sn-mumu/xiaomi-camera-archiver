@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from app import main as main_mod
-from app import merger, naming, space
+from app import merger, naming, planner, space
 from app.config import Config
 
 GIB = 1024 ** 3
@@ -51,6 +51,7 @@ class FakeRunner:
         create_part=True,
         source_duration=60.0,
         part_size=1024,
+        fail_probe=(),
     ):
         self.ffmpeg_rc = ffmpeg_rc
         self.output_duration = output_duration
@@ -58,6 +59,7 @@ class FakeRunner:
         self.create_part = create_part
         self.source_duration = source_duration
         self.part_size = int(part_size)
+        self.fail_probe = set(fail_probe)
         self.calls = []
 
     def run(self, cmd):
@@ -66,6 +68,8 @@ class FakeRunner:
         binary = os.path.basename(str(command[0]))
         if binary.startswith("ffprobe"):
             path = command[-1]
+            if os.path.basename(path) in self.fail_probe:
+                return subprocess.CompletedProcess(command, 1, "", "moov atom not found")
             if path.endswith(".part.mp4"):
                 duration, has_video = self.output_duration, self.video
             else:
@@ -89,6 +93,27 @@ class FakeRunner:
 
     def ffmpeg_calls(self):
         return [call for call in self.calls if os.path.basename(str(call[0])).startswith("ffmpeg")]
+
+
+class FailingThenInterruptRunner(FakeRunner):
+    """首批 ffmpeg 失败；第二批 ffmpeg 调用前读取 state.json 并抛 KeyboardInterrupt。"""
+
+    def __init__(self, state_path, **kwargs):
+        super().__init__(ffmpeg_rc=1, create_part=True, **kwargs)
+        self.state_path = state_path
+        self.merge_calls = 0
+        self.observed_state = None
+
+    def run(self, cmd):
+        command = list(cmd)
+        binary = os.path.basename(str(command[0]))
+        if binary.startswith("ffmpeg") and "-h" not in command:
+            self.merge_calls += 1
+            if self.merge_calls == 2:
+                with open(self.state_path, "r", encoding="utf-8") as handle:
+                    self.observed_state = json.load(handle)
+                raise KeyboardInterrupt()
+        return super().run(command)
 
 
 class FakeDisk:
@@ -191,6 +216,17 @@ class OrchestrationTestBase(unittest.TestCase):
         with open(path, "rb") as handle:
             return handle.read()
 
+    def state_path(self):
+        return os.path.join(self.state_dir, "state.json")
+
+    def read_state(self):
+        with open(self.state_path(), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def write_state(self, state):
+        with open(self.state_path(), "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+
 
 class MergeOrchestrationTest(OrchestrationTestBase):
     def test_successful_merge_deletes_sources_after_validation(self):
@@ -259,6 +295,30 @@ class MergeOrchestrationTest(OrchestrationTestBase):
         self.assertFalse(os.path.exists(os.path.join(self.root, CAMERA, HOUR12)))
         self.assertEqual(runner.ffmpeg_calls(), [])
         self.assertIn("hour_dir_removed", self.log_text())
+
+
+class StartupScanTest(OrchestrationTestBase):
+    def test_two_rounds_log_candidates_once_and_scan_once_per_round(self):
+        self.make_clip(HOUR12, "29M06S_1756700946.mp4")
+        self.make_clip(HOUR12, "30M06S_1756701006.mp4")
+        config = self.make_config()
+        runtime = self.make_runtime(config, runner=FakeRunner(output_duration=120.0))
+
+        real_scan = planner.scan
+        calls = []
+
+        def counting_scan(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real_scan(*args, **kwargs)
+
+        with mock.patch.object(main_mod.planner, "scan", side_effect=counting_scan):
+            main_mod.run_round(config, runtime)
+            main_mod.run_round(config, runtime)
+
+        # 每轮只扫描一次（启动不额外扫描），首轮懒记一条 startup_archive_candidates
+        self.assertEqual(len(calls), 2)
+        log = self.log_text()
+        self.assertEqual(log.count("startup_archive_candidates"), 1)
 
 
 class FailureOrchestrationTest(OrchestrationTestBase):
@@ -614,6 +674,9 @@ class BackoffTest(OrchestrationTestBase):
         self.assertEqual(len(failing.ffmpeg_calls()), calls_before)
         with open(state_path, "r", encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["stats"]["batches_backoff"], 1)
+        log = self.log_text()
+        self.assertIn("INFO batch_backoff count=1", log)
+        self.assertNotIn("WARNING batch_backoff", log)
 
         # 到期后自动重试；成功则清零
         with open(state_path, "r", encoding="utf-8") as handle:
@@ -628,6 +691,451 @@ class BackoffTest(OrchestrationTestBase):
             self.assertEqual(json.load(handle)["failures"], {})
         self.assertFalse(os.path.exists(first))
         self.assertFalse(os.path.exists(second))
+
+
+class FailurePolicyTest(OrchestrationTestBase):
+    def test_backoff_grows_exponentially_and_caps_at_48_hours(self):
+        self.make_clip(HOUR12, "29M06S_1756700946.mp4")
+        self.make_clip(HOUR12, "30M06S_1756701006.mp4")
+        config = self.make_config(
+            max_consecutive_failures=1,
+            failure_backoff_hours=6,
+            batch_max_attempts=10,
+            quarantine_after_attempts=10,
+            max_retries_per_cycle=5,
+        )
+        runner = FakeRunner(ffmpeg_rc=1, create_part=True)
+        runtime = self.make_runtime(config, runner=runner)
+        key = "{0}|{1}".format(CAMERA, HOUR12)
+
+        main_mod.run_round(config, runtime)  # 基线
+        expected_hours = [6, 12, 24, 48, 48]
+        for attempt, hours in enumerate(expected_hours, start=1):
+            if attempt > 1:
+                state = self.read_state()
+                state["failures"][key]["next_retry_at"] = time.time() - 1
+                self.write_state(state)
+            before = time.time()
+            result = main_mod.run_round(config, runtime)
+            self.assertEqual(result["failed"], 1, self.log_text())
+            entry = self.read_state()["failures"][key]
+            self.assertEqual(entry["count"], attempt)
+            delta_hours = (entry["next_retry_at"] - before) / 3600.0
+            self.assertAlmostEqual(
+                delta_hours, hours, delta=0.05,
+                msg="attempt={0} delta_hours={1}".format(attempt, delta_hours),
+            )
+
+    def test_batch_quarantined_after_max_attempts_not_retried(self):
+        first = self.make_clip(HOUR12, "29M06S_1756700946.mp4")
+        second = self.make_clip(HOUR12, "30M06S_1756701006.mp4")
+        config = self.make_config(
+            max_consecutive_failures=1,
+            failure_backoff_hours=0,
+            batch_max_attempts=3,
+            quarantine_after_attempts=3,
+            max_retries_per_cycle=2,
+        )
+        runner = FakeRunner(ffmpeg_rc=1, create_part=True)
+        runtime = self.make_runtime(config, runner=runner)
+        key = "{0}|{1}".format(CAMERA, HOUR12)
+
+        main_mod.run_round(config, runtime)  # 基线
+        for attempt in range(1, 4):
+            result = main_mod.run_round(config, runtime)
+            self.assertEqual(result["failed"], 1, self.log_text())
+            self.assertEqual(self.read_state()["failures"][key]["count"], attempt)
+
+        entry = self.read_state()["failures"][key]
+        self.assertTrue(entry.get("quarantined"))
+        log = self.log_text()
+        self.assertIn("batch_quarantined", log)
+        self.assertIn(key, log)
+
+        calls_before = len(runner.ffmpeg_calls())
+        result = main_mod.run_round(config, runtime)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["merged"], 0)
+        self.assertEqual(len(runner.ffmpeg_calls()), calls_before)
+        self.assertTrue(os.path.exists(first))
+        self.assertTrue(os.path.exists(second))
+        self.assertTrue(self.read_state()["failures"][key].get("quarantined"))
+
+    def test_retry_batches_capped_leaving_budget_for_new_batches(self):
+        for hour_dir, names in (
+            (HOUR10, ("29M06S_1756693746.mp4", "30M06S_1756693806.mp4")),
+            (HOUR11, ("29M06S_1756697346.mp4", "30M06S_1756697406.mp4")),
+            (HOUR12, ("29M06S_1756700946.mp4", "30M06S_1756701006.mp4")),
+        ):
+            for name in names:
+                self.make_clip(hour_dir, name)
+        config = self.make_config(
+            max_batches_per_cycle=2,
+            max_retries_per_cycle=1,
+            max_consecutive_failures=5,
+            failure_backoff_hours=6,
+        )
+        runner = FakeRunner(output_duration=120.0)
+        runtime = self.make_runtime(config, runner=runner)
+
+        main_mod.run_round(config, runtime)  # 基线
+        state = self.read_state()
+        due = time.time() - 60
+        for hour_dir in (HOUR10, HOUR11):
+            state["failures"]["{0}|{1}".format(CAMERA, hour_dir)] = {
+                "count": 1,
+                "last_reason": "ffmpeg_rc:1:boom",
+                "updated_at": "2025-09-01T12:00:00",
+                "next_retry_at": due,
+            }
+        self.write_state(state)
+
+        result = main_mod.run_round(config, runtime)
+        self.assertEqual(result["merged"], 2, self.log_text())
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(len(runner.ffmpeg_calls()), 2)
+        # 重试配额 1：HOUR10 重试成功，HOUR11 留给下一轮；新批次 HOUR12 不被挤掉
+        self.assertTrue(os.path.exists(self.archive_path("20250901_10.mp4")))
+        self.assertFalse(os.path.exists(self.archive_path("20250901_11.mp4")))
+        self.assertTrue(os.path.exists(self.archive_path("20250901_12.mp4")))
+        self.assertTrue(os.path.exists(self.clip_path(HOUR11, "29M06S_1756697346.mp4")))
+        failures = self.read_state()["failures"]
+        self.assertNotIn("{0}|{1}".format(CAMERA, HOUR10), failures)
+        self.assertIn("{0}|{1}".format(CAMERA, HOUR11), failures)
+
+    def test_stale_failures_pruned_for_missing_groups(self):
+        self.make_clip(HOUR12, "29M06S_1756700946.mp4")
+        self.make_clip(HOUR12, "30M06S_1756701006.mp4")
+        config = self.make_config()
+        runtime = self.make_runtime(config, runner=FakeRunner(output_duration=120.0))
+
+        main_mod.run_round(config, runtime)  # 基线
+        state = self.read_state()
+        stale_key = "{0}|2020010100".format(CAMERA)
+        state["failures"][stale_key] = {
+            "count": 1,
+            "last_reason": "ffmpeg_rc:1:boom",
+            "updated_at": "2020-01-01T00:00:00",
+            "next_retry_at": time.time() - 60,
+        }
+        self.write_state(state)
+
+        main_mod.run_round(config, runtime)
+        self.assertNotIn(stale_key, self.read_state()["failures"])
+        self.assertIn("failures_pruned", self.log_text())
+
+    def test_camera_ids_subset_keeps_unscanned_camera_failures(self):
+        self.make_clip(HOUR12, "29M06S_1756700946.mp4")
+        self.make_clip(HOUR12, "30M06S_1756701006.mp4")
+        other = "E4AAECF565A0"
+        other_dir = os.path.join(self.root, other, HOUR11)
+        os.makedirs(other_dir, exist_ok=True)
+        with open(
+            os.path.join(other_dir, "00_20250901110000_20250901111000.mp4"), "wb"
+        ) as handle:
+            handle.write(b"x" * 100)
+        config = self.make_config(camera_ids=[CAMERA])
+        runtime = self.make_runtime(config, runner=FakeRunner(output_duration=120.0))
+
+        main_mod.run_round(config, runtime)  # 基线
+        state = self.read_state()
+        other_group_key = "{0}|{1}".format(other, HOUR11)
+        other_stale_key = "{0}|2020010100".format(other)
+        same_camera_stale_key = "{0}|2020010100".format(CAMERA)
+        for key in (other_group_key, other_stale_key, same_camera_stale_key):
+            state["failures"][key] = {
+                "count": 1,
+                "last_reason": "ffmpeg_rc:1:boom",
+                "updated_at": "2020-01-01T00:00:00",
+                "next_retry_at": time.time() - 60,
+            }
+        self.write_state(state)
+
+        main_mod.run_round(config, runtime)
+        failures = self.read_state()["failures"]
+        # 不在 CAMERA_IDS 名单内的机位本轮未扫描，其 failures 必须完整保留
+        self.assertIn(other_group_key, failures)
+        self.assertIn(other_stale_key, failures)
+        # 本轮实际扫描过的机位，小时组已消失的旧记录正常清理
+        self.assertNotIn(same_camera_stale_key, failures)
+
+    def test_missing_camera_failures_preserved(self):
+        self.make_clip(HOUR12, "29M06S_1756700946.mp4")
+        self.make_clip(HOUR12, "30M06S_1756701006.mp4")
+        missing_camera = "deadbeefcafe"
+        config = self.make_config(camera_ids=[CAMERA, missing_camera])
+        runtime = self.make_runtime(config, runner=FakeRunner(output_duration=120.0))
+
+        main_mod.run_round(config, runtime)  # 基线（missing_cameras 告警）
+        state = self.read_state()
+        missing_key = "{0}|{1}".format(missing_camera, HOUR12)
+        state["failures"][missing_key] = {
+            "count": 1,
+            "last_reason": "ffmpeg_rc:1:boom",
+            "updated_at": "2020-01-01T00:00:00",
+            "next_retry_at": time.time() - 60,
+        }
+        self.write_state(state)
+
+        main_mod.run_round(config, runtime)
+        # missing_cameras 本轮未真正扫描，其 failures 不得被误删
+        self.assertIn(missing_key, self.read_state()["failures"])
+        self.assertIn("missing_cameras", self.log_text())
+
+
+class SourceQuarantineTest(OrchestrationTestBase):
+    BAD = "30M06S_1756701006.mp4"
+    GOOD = "29M06S_1756700946.mp4"
+
+    def _setup(self, **overrides):
+        good = self.make_clip(HOUR12, self.GOOD)
+        bad = self.make_clip(HOUR12, self.BAD)
+        values = dict(
+            quarantine_after_attempts=2,
+            max_consecutive_failures=5,
+            batch_max_attempts=6,
+            max_retries_per_cycle=2,
+            failure_backoff_hours=6,
+        )
+        values.update(overrides)
+        config = self.make_config(**values)
+        runner = FakeRunner(fail_probe={self.BAD}, output_duration=120.0)
+        runtime = self.make_runtime(config, runner=runner)
+        return config, runtime, good, bad
+
+    def test_probe_failed_source_quarantined_then_remaining_clip_merged(self):
+        config, runtime, good, bad = self._setup()
+        key = "{0}|{1}".format(CAMERA, HOUR12)
+        dest = os.path.join(
+            self.root, CAMERA, naming.QUARANTINE_DIR_NAME, HOUR12, self.BAD
+        )
+
+        main_mod.run_round(config, runtime)  # 基线
+        result = main_mod.run_round(config, runtime)  # 失败 1
+        self.assertEqual(result["failed"], 1, self.log_text())
+        self.assertTrue(os.path.exists(bad))
+        self.assertEqual(self.read_state()["failures"][key]["count"], 1)
+
+        result = main_mod.run_round(config, runtime)  # 失败 2 -> 隔离坏片段
+        self.assertEqual(result["failed"], 1, self.log_text())
+        self.assertFalse(os.path.exists(bad))
+        self.assertTrue(os.path.exists(dest))
+        self.assertTrue(os.path.exists(good))
+        log = self.log_text()
+        self.assertIn("source_quarantined camera={0} hour={1} file={2}".format(CAMERA, HOUR12, self.BAD), log)
+        self.assertNotIn(key, self.read_state()["failures"])
+
+        # 剩余片段作为新候选：下一轮记基线，再下一轮单片段归档
+        result = main_mod.run_round(config, runtime)
+        self.assertEqual(result["merged"], 0, self.log_text())
+        result = main_mod.run_round(config, runtime)
+        self.assertEqual(result["merged"], 1, self.log_text())
+        archive = self.archive_path("20250901_12.mp4")
+        self.assertTrue(os.path.exists(archive))
+        self.assertFalse(os.path.exists(good))
+        self.assertTrue(os.path.exists(dest))
+
+    def test_quarantine_move_failure_falls_back_to_regular_failure(self):
+        config, runtime, good, bad = self._setup(quarantine_after_attempts=1)
+        key = "{0}|{1}".format(CAMERA, HOUR12)
+
+        main_mod.run_round(config, runtime)  # 基线
+        with mock.patch.object(
+            main_mod, "_quarantine_bad_source", side_effect=OSError("permission denied")
+        ):
+            result = main_mod.run_round(config, runtime)
+
+        self.assertEqual(result["failed"], 1, self.log_text())
+        self.assertTrue(os.path.exists(good))
+        self.assertTrue(os.path.exists(bad))
+        log = self.log_text()
+        self.assertIn("source_quarantine_failed", log)
+        self.assertNotIn("source_quarantined camera=", log)
+        entry = self.read_state()["failures"][key]
+        self.assertEqual(entry["count"], 1)
+        self.assertEqual(entry["last_reason"], "source_probe_failed:{0}".format(self.BAD))
+        self.assertNotIn("hour_dir_removed", log)
+
+    def test_quarantine_success_removes_empty_hour_dir(self):
+        hour_dir = os.path.join(self.root, CAMERA, HOUR12)
+        os.makedirs(hour_dir, exist_ok=True)
+        bad = self.make_clip(HOUR12, self.BAD)
+        # 同批保留一个扁平机位目录片段，隔离移走坏源后 HOUR12 小时目录变空
+        good = os.path.join(self.root, CAMERA, self.GOOD)
+        with open(good, "wb") as handle:
+            handle.write(b"x" * 100)
+        config = self.make_config(
+            quarantine_after_attempts=1,
+            max_consecutive_failures=5,
+            batch_max_attempts=6,
+            max_retries_per_cycle=2,
+            failure_backoff_hours=6,
+        )
+        runtime = self.make_runtime(
+            config, runner=FakeRunner(fail_probe={self.BAD}, output_duration=120.0)
+        )
+        dest = os.path.join(
+            self.root, CAMERA, naming.QUARANTINE_DIR_NAME, HOUR12, self.BAD
+        )
+
+        main_mod.run_round(config, runtime)  # 基线
+        result = main_mod.run_round(config, runtime)  # 首次失败即隔离
+        self.assertEqual(result["failed"], 1, self.log_text())
+        self.assertFalse(os.path.exists(bad))
+        self.assertTrue(os.path.exists(dest))
+        self.assertTrue(os.path.exists(good))
+        self.assertFalse(os.path.exists(hour_dir))
+        self.assertIn("hour_dir_removed", self.log_text())
+
+    def test_quarantine_existing_dest_renamed_not_overwritten(self):
+        source = self.make_clip(HOUR12, self.BAD, payload=b"bad-source")
+        config = self.make_config()
+        runtime = self.make_runtime(config)
+        clip = naming.Clip(
+            path=source,
+            camera_id=CAMERA,
+            start=naming.epoch_to_local(1756701006),
+        )
+        batch = planner.ClipGroup(camera_id=CAMERA, hour=HOUR12, clips=[clip])
+        dest_dir = os.path.join(self.root, CAMERA, naming.QUARANTINE_DIR_NAME, HOUR12)
+        os.makedirs(dest_dir)
+        existing = os.path.join(dest_dir, self.BAD)
+        with open(existing, "wb") as handle:
+            handle.write(b"already-quarantined")
+
+        new_path = main_mod._quarantine_bad_source(
+            config, batch, self.BAD, log=runtime.log
+        )
+        self.assertNotEqual(new_path, existing)
+        self.assertEqual(self.read_bytes(existing), b"already-quarantined")
+        self.assertEqual(self.read_bytes(new_path), b"bad-source")
+        self.assertFalse(os.path.exists(source))
+        new_name = os.path.basename(new_path)
+        self.assertTrue(new_name.startswith("30M06S_1756701006_"), new_name)
+        self.assertTrue(new_name.endswith(".mp4"), new_name)
+        self.assertIn("source_quarantine_renamed", self.log_text())
+
+    def test_quarantine_duplicate_basename_warns_and_prefers_batch_hour(self):
+        first_path = self.make_clip(HOUR11, self.BAD, payload=b"hour11")
+        second_path = self.make_clip(HOUR12, self.BAD, payload=b"hour12")
+        config = self.make_config()
+        runtime = self.make_runtime(config)
+        clip_h11 = naming.Clip(
+            path=first_path,
+            camera_id=CAMERA,
+            start=naming.epoch_to_local(1756697406),
+        )
+        clip_h12 = naming.Clip(
+            path=second_path,
+            camera_id=CAMERA,
+            start=naming.epoch_to_local(1756701006),
+        )
+        batch = planner.ClipGroup(
+            camera_id=CAMERA, hour=HOUR12, clips=[clip_h11, clip_h12]
+        )
+
+        new_path = main_mod._quarantine_bad_source(
+            config, batch, self.BAD, log=runtime.log
+        )
+        self.assertEqual(os.path.basename(new_path), self.BAD)
+        self.assertTrue(os.path.exists(first_path))
+        self.assertFalse(os.path.exists(second_path))
+        self.assertEqual(self.read_bytes(new_path), b"hour12")
+        log = self.log_text()
+        self.assertIn("WARNING source_quarantine_ambiguous", log)
+
+    def test_ffmpeg_rc_failure_never_quarantines_source(self):
+        good = self.make_clip(HOUR12, self.GOOD)
+        bad = self.make_clip(HOUR12, self.BAD)
+        config = self.make_config(
+            quarantine_after_attempts=2,
+            max_consecutive_failures=2,
+            batch_max_attempts=6,
+            max_retries_per_cycle=2,
+            failure_backoff_hours=0,
+        )
+        runner = FakeRunner(ffmpeg_rc=1, create_part=True)
+        runtime = self.make_runtime(config, runner=runner)
+        key = "{0}|{1}".format(CAMERA, HOUR12)
+
+        main_mod.run_round(config, runtime)  # 基线
+        for _ in range(2):
+            result = main_mod.run_round(config, runtime)
+            self.assertEqual(result["failed"], 1, self.log_text())
+
+        entry = self.read_state()["failures"][key]
+        self.assertGreaterEqual(entry["count"], 2)
+        self.assertIn("ffmpeg_rc", entry["last_reason"])
+        self.assertTrue(os.path.exists(good))
+        self.assertTrue(os.path.exists(bad))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.root, CAMERA, naming.QUARANTINE_DIR_NAME))
+        )
+        log = self.log_text()
+        self.assertNotIn("source_quarantined", log)
+        self.assertIn("ffmpeg_rc", log)
+
+    def test_quarantine_helper_rejects_unsafe_filename(self):
+        source = self.make_clip(HOUR12, self.GOOD)
+        config = self.make_config()
+        clip = naming.Clip(
+            path=source,
+            camera_id=CAMERA,
+            start=naming.epoch_to_local(1756700946),
+        )
+        batch = planner.ClipGroup(camera_id=CAMERA, hour=HOUR12, clips=[clip])
+        for unsafe in ("../evil.mp4", "a/b.mp4", "a\\b.mp4", "..", "", "C:evil.mp4"):
+            with self.subTest(filename=unsafe):
+                with self.assertRaises(ValueError) as ctx:
+                    main_mod._quarantine_bad_source(config, batch, unsafe)
+                self.assertTrue(
+                    str(ctx.exception).startswith("unsafe_filename:"),
+                    str(ctx.exception),
+                )
+
+
+class StatePersistenceTest(OrchestrationTestBase):
+    def test_batch_progress_persisted_and_saved_on_interrupt(self):
+        for hour_dir, names in (
+            (HOUR10, ("29M06S_1756693746.mp4", "30M06S_1756693806.mp4")),
+            (HOUR11, ("29M06S_1756697346.mp4", "30M06S_1756697406.mp4")),
+        ):
+            for name in names:
+                self.make_clip(hour_dir, name)
+        config = self.make_config(
+            max_consecutive_failures=1,
+            failure_backoff_hours=6,
+            batch_max_attempts=5,
+            quarantine_after_attempts=5,
+            max_batches_per_cycle=2,
+            max_retries_per_cycle=2,
+        )
+        key10 = "{0}|{1}".format(CAMERA, HOUR10)
+        runner = FailingThenInterruptRunner(self.state_path())
+        runtime = self.make_runtime(config, runner=runner)
+
+        main_mod.run_round(config, runtime)  # 基线
+        with self.assertRaises(KeyboardInterrupt):
+            main_mod.run_round(config, runtime)
+
+        # 第一批失败处理完后已落盘，第二批开始前可读到最新 failures 与 stats
+        observed = runner.observed_state
+        self.assertIsNotNone(observed)
+        self.assertEqual(observed["failures"][key10]["count"], 1)
+        self.assertGreater(observed["failures"][key10]["next_retry_at"], 0)
+        self.assertEqual(observed["stats"]["batches_failed"], 1)
+
+        # 中断经 finally 保存：状态不丢失，且锁已释放可继续下一轮
+        persisted = self.read_state()
+        self.assertEqual(persisted["failures"][key10]["count"], 1)
+        self.assertGreater(persisted["failures"][key10]["next_retry_at"], 0)
+        self.assertEqual(persisted["stats"]["batches_failed"], 1)
+
+        runtime.merger._runner = FakeRunner(output_duration=120.0)
+        result = main_mod.run_round(config, runtime)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["merged"], 1, self.log_text())
+        self.assertTrue(os.path.exists(self.archive_path("20250901_11.mp4")))
 
 
 class RunOnceExitCodeTest(unittest.TestCase):

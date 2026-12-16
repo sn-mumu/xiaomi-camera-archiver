@@ -71,6 +71,8 @@ def _sanitize_failures(raw: Any) -> Dict[str, Dict[str, Any]]:
         retry_at = value.get("next_retry_at")
         if isinstance(retry_at, (int, float)) and float(retry_at) > 0:
             entry["next_retry_at"] = float(retry_at)
+        if bool(value.get("quarantined", False)):
+            entry["quarantined"] = True
         result[str(key)] = entry
     return result
 
